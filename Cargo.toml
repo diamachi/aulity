@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/aulity-engine", "crates/aulity-tap-spike", "src-tauri"]
+resolver = "3"

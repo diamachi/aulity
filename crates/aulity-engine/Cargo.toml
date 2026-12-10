@@ -1,0 +1,12 @@
+[package]
+name = "aulity-engine"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+cpal = "0.15"
+rtrb = "0.3"
+rubato = "0.16"
+symphonia = { version = "0.5", features = ["all"] }
