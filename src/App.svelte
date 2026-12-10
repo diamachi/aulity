@@ -1,10 +1,34 @@
 <script>
+  import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { open } from '@tauri-apps/plugin-dialog';
 
   let clips = $state([]);
   let status = $state('Import audio files to build your soundboard.');
   let busy = $state(false);
+
+  onMount(async () => {
+    try {
+      const result = await invoke('restore_clips');
+      clips = result.clips;
+      if (result.skipped.length > 0) {
+        status = `Skipped missing files: ${result.skipped.join(', ')}`;
+      } else if (clips.length > 0) {
+        status = `Restored ${clips.length} clip(s) from your library.`;
+      }
+    } catch (error) {
+      status = `Restore failed: ${error}`;
+    }
+  });
+
+  async function removeClip(id) {
+    try {
+      await invoke('remove_clip', { id });
+      clips = clips.filter((clip) => clip.id !== id);
+    } catch (error) {
+      status = `Remove failed: ${error}`;
+    }
+  }
 
   async function chooseFiles() {
     const selected = await open({
@@ -81,6 +105,7 @@
           <div class="card-actions">
             <button onclick={() => play(clip.id)}>Play</button>
             <button class="secondary" onclick={() => stop(clip.id)}>Stop</button>
+            <button class="secondary" onclick={() => removeClip(clip.id)}>Remove</button>
           </div>
         </article>
       {/each}

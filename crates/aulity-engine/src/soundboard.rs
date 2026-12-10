@@ -82,6 +82,13 @@ impl Soundboard {
             .map_err(|_| "soundboard command queue is full".to_string())
     }
 
+    /// Removes a clip from the library after stopping its voice.
+    pub fn unregister_clip(&self, id: u64) -> Result<(), String> {
+        self.stop(id)?;
+        Self::lock(&self.clips)?.remove(&id);
+        Ok(())
+    }
+
     pub fn stop(&self, id: u64) -> Result<(), String> {
         Self::lock(&self.commands)?
             .push(SoundCommand::Stop(id))
