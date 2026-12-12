@@ -15,6 +15,7 @@ use std::{
 };
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use rtrb::Consumer;
 use rubato::{FftFixedInOut, Resampler};
 
 use crate::{
@@ -22,6 +23,14 @@ use crate::{
     format::{CHANNELS, SAMPLE_RATE},
     mixer::soft_limit,
 };
+
+/// How triggering an already-playing clip ID behaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetriggerMode {
+    Restart,
+    Ignore,
+    Overlap,
+}
 
 /// An immutable clip in the canonical format, cheap to clone.
 #[derive(Debug)]
@@ -38,6 +47,29 @@ impl Clip {
 
     pub fn frames(&self) -> usize {
         self.samples.len() / CHANNELS
+    }
+
+    /// Downsamples peak amplitude across `buckets` slices for waveform rendering.
+    pub fn peaks(&self, buckets: usize) -> Vec<f32> {
+        let total = self.frames();
+        if buckets == 0 || total == 0 {
+            return Vec::new();
+        }
+
+        let mut peaks = Vec::with_capacity(buckets);
+        for bucket in 0..buckets {
+            let start = (bucket * total / buckets).min(total - 1);
+            let end = ((bucket + 1) * total / buckets).max(start + 1).min(total);
+            let mut max_amp = 0.0_f32;
+            for frame in start..end {
+                let idx = frame * CHANNELS;
+                max_amp = max_amp
+                    .max(self.samples[idx].abs())
+                    .max(self.samples[idx + 1].abs());
+            }
+            peaks.push(max_amp);
+        }
+        peaks
     }
 }
 
@@ -85,10 +117,13 @@ impl Voice {
     }
 }
 
-/// Sums active voices and applies the soft limiter to every output sample.
+/// Sums active voices and an optional auxiliary stream, applying a soft limiter to the bus.
 pub struct Mixer {
     voices: Vec<Voice>,
     idle: Arc<AtomicBool>,
+    bus_gain: f32,
+    aux: Option<Consumer<f32>>,
+    aux_gain: f32,
 }
 
 impl Default for Mixer {
@@ -102,6 +137,9 @@ impl Mixer {
         Self {
             voices: Vec::new(),
             idle: Arc::new(AtomicBool::new(true)),
+            bus_gain: 1.0,
+            aux: None,
+            aux_gain: 1.0,
         }
     }
 
@@ -113,18 +151,58 @@ impl Mixer {
         self.idle.load(Ordering::Relaxed)
     }
 
+    pub fn set_bus_gain(&mut self, gain: f32) {
+        self.bus_gain = gain.max(0.0);
+    }
+
+    pub fn set_aux_consumer(&mut self, consumer: Consumer<f32>) {
+        self.aux = Some(consumer);
+    }
+
+    pub fn clear_aux_consumer(&mut self) {
+        self.aux = None;
+    }
+
+    pub fn set_aux_gain(&mut self, gain: f32) {
+        self.aux_gain = gain.max(0.0);
+    }
+
     /// Starts a clip. Call from the control thread, not from an audio callback.
     pub fn add_clip(&mut self, clip: Arc<Clip>, gain: f32, looping: bool) {
         self.add_voice(0, clip, gain, looping);
     }
 
-    /// Starts a clip under a caller-chosen ID, so overlapping clips can be stopped individually.
+    /// Starts a clip under a caller-chosen ID, restarting any active voice with that ID.
     ///
     /// ID 0 is anonymous: it never replaces another voice, which is how [`Mixer::add_clip`]
     /// allows several clips to overlap.
     pub fn add_voice(&mut self, id: u64, clip: Arc<Clip>, gain: f32, looping: bool) {
+        self.add_voice_with(id, clip, gain, looping, RetriggerMode::Restart);
+    }
+
+    /// Starts a clip under a caller-chosen ID using the requested retrigger behavior.
+    pub fn add_voice_with(
+        &mut self,
+        id: u64,
+        clip: Arc<Clip>,
+        gain: f32,
+        looping: bool,
+        retrigger: RetriggerMode,
+    ) {
         if id != 0 {
-            self.stop(id);
+            match retrigger {
+                RetriggerMode::Restart => self.stop(id),
+                RetriggerMode::Ignore => {
+                    if self
+                        .voices
+                        .iter()
+                        .any(|voice| voice.id == id && !voice.finished)
+                    {
+                        return;
+                    }
+                }
+                RetriggerMode::Overlap => {}
+            }
         }
         self.voices.push(Voice {
             id,
@@ -160,7 +238,13 @@ impl Mixer {
                     right += voice_right;
                 }
             }
-            // Overlapping clips can sum past full scale, so the limiter is not optional.
+            left *= self.bus_gain;
+            right *= self.bus_gain;
+            if let Some(aux) = self.aux.as_mut() {
+                left += aux.pop().unwrap_or(0.0) * self.aux_gain;
+                right += aux.pop().unwrap_or(0.0) * self.aux_gain;
+            }
+            // Overlapping clips and mixed live mic can sum past full scale, so limit every bus.
             frame[0] = soft_limit(left);
             frame[1] = soft_limit(right);
         }
@@ -282,6 +366,30 @@ impl fmt::Display for PlayError {
 }
 
 impl std::error::Error for PlayError {}
+
+/// Finds an output device by case-insensitive substring, or returns the default output.
+pub(crate) fn find_output_device(name: Option<&str>) -> Result<cpal::Device, PlayError> {
+    let host = cpal::default_host();
+    let Some(name) = name else {
+        return host
+            .default_output_device()
+            .ok_or(PlayError::NoOutputDevice);
+    };
+
+    let needle = name.to_lowercase();
+    for device in host
+        .devices()
+        .map_err(|error| PlayError::Stream(error.to_string()))?
+    {
+        let device_name = device.name().unwrap_or_default();
+        if device_name.to_lowercase().contains(&needle) && device.default_output_config().is_ok() {
+            return Ok(device);
+        }
+    }
+    Err(PlayError::Stream(format!(
+        "no output device matches {name:?}"
+    )))
+}
 
 /// Chooses an f32 stereo output configuration, preferring 48 kHz.
 ///
@@ -555,5 +663,55 @@ mod tests {
         let handle = AudioHandle::spawn();
         assert!(!handle.is_playing().unwrap());
         handle.stop().unwrap();
+    }
+
+    #[test]
+    fn mixer_sums_aux_stream_with_bus_gain_and_limiter() {
+        let (mut producer, consumer) = rtrb::RingBuffer::<f32>::new(64);
+        for _ in 0..8 {
+            producer.push(0.6).unwrap();
+            producer.push(0.6).unwrap();
+        }
+
+        let mut mixer = Mixer::new();
+        mixer.add_clip(sine_clip(0.5, 8), 1.0, false);
+        mixer.set_bus_gain(0.5);
+        mixer.set_aux_consumer(consumer);
+        mixer.set_aux_gain(1.0);
+
+        let mut output = vec![0.0; 8 * CHANNELS];
+        mixer.render(&mut output);
+
+        assert!(peak(&output) <= 1.0);
+        // Frame 0 sine is 0.0, so output equals aux sample (0.6) alone.
+        assert!((output[0] - 0.6).abs() < 1e-5);
+        assert!(peak(&output) > 0.6);
+    }
+
+    #[test]
+    fn retrigger_ignore_and_overlap_behave_as_configured() {
+        let clip = sine_clip(0.3, 480);
+
+        let mut ignore_mixer = Mixer::new();
+        ignore_mixer.add_voice_with(7, Arc::clone(&clip), 1.0, false, RetriggerMode::Ignore);
+        ignore_mixer.add_voice_with(7, Arc::clone(&clip), 1.0, false, RetriggerMode::Ignore);
+        let mut ignore_out = vec![0.0; 480 * CHANNELS];
+        ignore_mixer.render(&mut ignore_out);
+        assert!((peak(&ignore_out) - 0.3).abs() < 0.01);
+
+        let mut overlap_mixer = Mixer::new();
+        overlap_mixer.add_voice_with(7, Arc::clone(&clip), 1.0, false, RetriggerMode::Overlap);
+        overlap_mixer.add_voice_with(7, clip, 1.0, false, RetriggerMode::Overlap);
+        let mut overlap_out = vec![0.0; 480 * CHANNELS];
+        overlap_mixer.render(&mut overlap_out);
+        assert!((peak(&overlap_out) - 0.6).abs() < 0.01);
+    }
+
+    #[test]
+    fn clip_peaks_downsample_into_requested_buckets() {
+        let clip = sine_clip(0.5, 4_800);
+        let peaks = clip.peaks(16);
+        assert_eq!(peaks.len(), 16);
+        assert!(peaks.iter().all(|p| *p > 0.4 && *p <= 0.51));
     }
 }

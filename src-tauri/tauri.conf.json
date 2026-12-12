@@ -13,8 +13,10 @@
     "windows": [
       {
         "title": "Aulity",
-        "width": 560,
-        "height": 460
+        "width": 780,
+        "height": 620,
+        "minWidth": 640,
+        "minHeight": 500
       }
     ],
     "security": {
@@ -22,7 +24,8 @@
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
+    "icon": ["icons/icon.png"],
     "macOS": {
       "minimumSystemVersion": "15.0"
     }

@@ -1,197 +1,142 @@
-<script>
+<script lang="ts">
   import { onMount } from 'svelte';
-  import { invoke } from '@tauri-apps/api/core';
-  import { open } from '@tauri-apps/plugin-dialog';
+  import AppMixer from './components/AppMixer.svelte';
+  import MicStudio from './components/MicStudio.svelte';
+  import RoutingSetup from './components/RoutingSetup.svelte';
+  import SoundGrid from './components/SoundGrid.svelte';
+  import { audioDevices, type DeviceListInfo } from './lib/ipc';
+  import { STRINGS } from './lib/strings';
 
-  let clips = $state([]);
-  let status = $state('Import audio files to build your soundboard.');
-  let busy = $state(false);
+  type Tab = 'soundboard' | 'mic' | 'mixer' | 'routing';
 
-  onMount(async () => {
-    try {
-      const result = await invoke('restore_clips');
-      clips = result.clips;
-      if (result.skipped.length > 0) {
-        status = `Skipped missing files: ${result.skipped.join(', ')}`;
-      } else if (clips.length > 0) {
-        status = `Restored ${clips.length} clip(s) from your library.`;
-      }
-    } catch (error) {
-      status = `Restore failed: ${error}`;
-    }
+  let activeTab = $state<Tab>('soundboard');
+  let status = $state('Ready.');
+  let soundboardVirtualConfigured = $state(false);
+
+  let devices = $state<DeviceListInfo>({
+    inputs: [],
+    outputs: [],
+    defaultInput: null,
+    defaultOutput: null,
+    virtualDevice: null,
   });
 
-  async function removeClip(id) {
+  async function refreshDevices() {
     try {
-      await invoke('remove_clip', { id });
-      clips = clips.filter((clip) => clip.id !== id);
+      devices = await audioDevices();
     } catch (error) {
-      status = `Remove failed: ${error}`;
+      status = `Device list failed: ${error}`;
     }
   }
 
-  async function chooseFiles() {
-    const selected = await open({
-      multiple: true,
-      filters: [
-        {
-          name: 'Audio',
-          extensions: ['wav', 'mp3', 'flac', 'ogg', 'm4a', 'aac', 'aiff', 'caf'],
-        },
-      ],
-    });
-    if (!Array.isArray(selected) || selected.length === 0) return;
-
-    busy = true;
-    for (const path of selected) {
-      try {
-        const info = await invoke('import_clip', { path });
-        clips.push(info);
-        status = `Imported ${info.name}`;
-      } catch (error) {
-        status = `Import failed: ${error}`;
-      }
-    }
-    busy = false;
-  }
-
-  async function play(id) {
-    try {
-      await invoke('play_clip', { id });
-    } catch (error) {
-      status = `Playback failed: ${error}`;
-    }
-  }
-
-  async function stop(id) {
-    try {
-      await invoke('stop_clip', { id });
-    } catch (error) {
-      status = `Stop failed: ${error}`;
-    }
-  }
-
-  async function stopAll() {
-    try {
-      await invoke('stop_all');
-      status = 'Stopped all clips.';
-    } catch (error) {
-      status = `Stop all failed: ${error}`;
-    }
-  }
+  onMount(refreshDevices);
 </script>
 
 <main>
   <header>
     <div>
-      <h1>Aulity</h1>
-      <p class="subtitle">Soundboard</p>
+      <h1>{STRINGS.appName}</h1>
     </div>
-    <button class="panic" onclick={stopAll} disabled={clips.length === 0}>Stop all</button>
+    <nav class="tabs" aria-label="Primary">
+      <button
+        class:active={activeTab === 'soundboard'}
+        onclick={() => (activeTab = 'soundboard')}
+      >
+        {STRINGS.tabs.soundboard}
+      </button>
+      <button class:active={activeTab === 'mic'} onclick={() => (activeTab = 'mic')}>
+        {STRINGS.tabs.mic}
+      </button>
+      <button class:active={activeTab === 'mixer'} onclick={() => (activeTab = 'mixer')}>
+        {STRINGS.tabs.mixer}
+      </button>
+      <button class:active={activeTab === 'routing'} onclick={() => (activeTab = 'routing')}>
+        {STRINGS.tabs.routing}
+      </button>
+    </nav>
   </header>
 
-  <div class="row">
-    <button onclick={chooseFiles} disabled={busy}>Import audio…</button>
+  <div class:hidden={activeTab !== 'soundboard'}>
+    <SoundGrid onStatus={(msg) => (status = msg)} />
   </div>
 
-  {#if clips.length === 0}
-    <p class="empty">No clips yet. Import one or more audio files.</p>
-  {:else}
-    <div class="grid">
-      {#each clips as clip (clip.id)}
-        <article class="card">
-          <h2>{clip.name}</h2>
-          <p>{clip.seconds.toFixed(2)} s · {clip.sourceRate} Hz</p>
-          <div class="card-actions">
-            <button onclick={() => play(clip.id)}>Play</button>
-            <button class="secondary" onclick={() => stop(clip.id)}>Stop</button>
-            <button class="secondary" onclick={() => removeClip(clip.id)}>Remove</button>
-          </div>
-        </article>
-      {/each}
-    </div>
-  {/if}
+  <div class:hidden={activeTab !== 'mic'}>
+    <MicStudio
+      {devices}
+      {soundboardVirtualConfigured}
+      active={activeTab === 'mic'}
+      onStatus={(msg) => (status = msg)}
+    />
+  </div>
 
-  <p class="status">{status}</p>
+  <div class:hidden={activeTab !== 'routing'}>
+    <RoutingSetup
+      {devices}
+      onRefreshDevices={refreshDevices}
+      onVirtualConfigured={(configured) => (soundboardVirtualConfigured = configured)}
+      onStatus={(msg) => (status = msg)}
+    />
+  </div>
+
+  <div class:hidden={activeTab !== 'mixer'}>
+    <AppMixer active={activeTab === 'mixer'} onStatus={(msg) => (status = msg)} />
+  </div>
+
+  <footer class="status-bar">{status}</footer>
 </main>
 
 <style>
   :root {
     color-scheme: dark;
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    background: #14161a;
+    color: #eef1f5;
   }
   main {
-    max-width: 720px;
-    margin: 2rem auto;
-    padding: 0 1.5rem;
+    max-width: 820px;
+    margin: 1.25rem auto;
+    padding: 0 1.25rem 2rem;
   }
   header {
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
     align-items: center;
+    gap: 0.75rem;
+    padding-bottom: 0.9rem;
+    margin-bottom: 1rem;
+    border-bottom: 1px solid #2c3138;
   }
   h1 {
-    font-size: 1.5rem;
+    font-size: 1.35rem;
     margin: 0;
   }
-  .subtitle {
-    color: #9aa0a6;
-    margin: 0.15rem 0 0;
-    font-size: 0.85rem;
+  .tabs {
+    display: flex;
+    gap: 0.4rem;
+    flex-wrap: wrap;
   }
-  .row {
-    margin: 1.25rem 0;
-  }
-  button {
-    background: #2d6cdf;
-    color: white;
+  .tabs button {
+    background: #252930;
+    color: #c4c9d0;
     border: none;
     border-radius: 6px;
     padding: 0.45rem 0.85rem;
     font-size: 0.85rem;
     cursor: pointer;
   }
-  button:disabled {
-    background: #3a3f44;
-    cursor: default;
+  .tabs button.active {
+    background: #2d6cdf;
+    color: white;
   }
-  button.secondary {
-    background: #3a3f44;
+  .hidden {
+    display: none;
   }
-  button.panic {
-    background: #b3261e;
-  }
-  .grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
-    gap: 0.75rem;
-  }
-  .card {
-    background: #1e2126;
-    border: 1px solid #2c3138;
-    border-radius: 10px;
-    padding: 0.75rem;
-  }
-  .card h2 {
-    font-size: 0.85rem;
-    margin: 0 0 0.35rem;
-    word-break: break-word;
-  }
-  .card p {
-    color: #9aa0a6;
-    font-size: 0.75rem;
-    margin: 0 0 0.6rem;
-  }
-  .card-actions {
-    display: flex;
-    gap: 0.4rem;
-  }
-  .empty {
-    color: #9aa0a6;
-  }
-  .status {
-    margin-top: 1.25rem;
-    font-size: 0.85rem;
+  .status-bar {
+    margin-top: 1.5rem;
+    padding-top: 0.75rem;
+    border-top: 1px solid #2c3138;
+    font-size: 0.8rem;
     color: #9aa0a6;
   }
 </style>

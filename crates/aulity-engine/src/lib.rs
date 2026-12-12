@@ -4,6 +4,7 @@
 
 pub mod decode;
 pub mod format;
+pub mod mic;
 pub mod mixer;
 pub mod player;
 pub mod soundboard;

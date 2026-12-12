@@ -20,6 +20,8 @@ Short, verified guidance for AI agents working in this repository.
   - `npx tauri dev` — run the app (starts Vite and `cargo run`). Do not pass extra CLI flags
     through `--`; they go to `cargo run` and fail. **It restarts the app on every Rust edit**,
     so do not touch Rust sources while the maintainer is testing in the UI.
+  - The soundboard library lives in `src-tauri/src/db.rs` (rusqlite, `bundled`) at
+    `<app data dir>/aulity.db`. Clip IDs are SQLite rowids (`i64` in SQL, `u64` in Rust).
   - `./crates/aulity-tap-spike/package.sh` — build and sign the tap spike `.app` (identifier-only
     ad-hoc requirement, so rebuilds keep TCC grants). Run it through `open`, not directly:
     `open -W -n --stdout /tmp/tap.log --stderr /tmp/tap.log target/tap-spike/AulityTapSpike.app --args --list`

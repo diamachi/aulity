@@ -1,0 +1,127 @@
+name: Build Aulity
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  macos-arm64:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: npm ci
+
+      - name: Run Rust tests
+        run: |
+          cargo test -p aulity-engine
+          cargo test -p aulity
+
+      - name: Import macOS signing certificate
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          if [[ -z "$APPLE_CERTIFICATE" ]]; then
+            echo "error: APPLE_CERTIFICATE secret is not set" >&2
+            exit 1
+          fi
+          KEYCHAIN_PATH="$RUNNER_TEMP/aulity-build.keychain-db"
+          KEYCHAIN_PASS="aulity-ci-temp"
+          CERT_PATH="$RUNNER_TEMP/aulity-signing.p12"
+
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          openssl pkcs12 -in "$CERT_PATH" -clcerts -nokeys -out "$RUNNER_TEMP/aulity-signing.crt" -passin "pass:$APPLE_CERTIFICATE_PASSWORD" 2>/dev/null || \
+            openssl pkcs12 -in "$CERT_PATH" -legacy -clcerts -nokeys -out "$RUNNER_TEMP/aulity-signing.crt" -passin "pass:$APPLE_CERTIFICATE_PASSWORD"
+          security add-trusted-cert -p codeSign -k "$KEYCHAIN_PATH" "$RUNNER_TEMP/aulity-signing.crt"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH" "$RUNNER_TEMP/aulity-signing.crt"
+
+      - name: Build signed DMG
+        run: npx tauri build --target aarch64-apple-darwin
+
+      - name: Verify TCC designated requirement
+        run: |
+          APP_PATH="target/aarch64-apple-darwin/release/bundle/macos/Aulity.app"
+          codesign --verify --strict --verbose=2 "$APP_PATH"
+          DESIGNATED="$(codesign -d -r- "$APP_PATH" 2>&1)"
+          echo "$DESIGNATED"
+          if echo "$DESIGNATED" | grep -Fq "cdhash"; then
+            echo "error: designated requirement uses cdhash" >&2
+            exit 1
+          fi
+          if ! echo "$DESIGNATED" | grep -Fq 'identifier "com.aulity.app"'; then
+            echo "error: missing identifier com.aulity.app" >&2
+            exit 1
+          fi
+
+      - name: Clean up temporary keychain
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/aulity-signing.p12"
+          security delete-keychain "$RUNNER_TEMP/aulity-build.keychain-db" 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aulity-macos-arm64-dmg
+          path: target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            name: aulity-windows-x64
+          - target: aarch64-pc-windows-msvc
+            name: aulity-windows-arm64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: npm ci
+
+      - name: Run Rust tests
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: |
+          cargo test -p aulity-engine
+          cargo test -p aulity
+
+      - name: Build Windows installer
+        run: npx tauri build --target ${{ matrix.target }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}-nsis
+          path: target/${{ matrix.target }}/release/bundle/nsis/*.exe

@@ -3,3 +3,7 @@
 node_modules/
 .DS_Store
 *.log
+*.p12
+*.cer
+*.key
+*.pem
