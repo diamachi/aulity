@@ -1,17 +1,28 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
+  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import AppMixer from './components/AppMixer.svelte';
+  import EqEditor from './components/EqEditor.svelte';
   import MicStudio from './components/MicStudio.svelte';
   import RoutingSetup from './components/RoutingSetup.svelte';
+  import SettingsBackup from './components/SettingsBackup.svelte';
   import SoundGrid from './components/SoundGrid.svelte';
-  import { audioDevices, type DeviceListInfo } from './lib/ipc';
+  import {
+    audioDeviceDetails,
+    audioDevices,
+    type AudioDeviceDescriptor,
+    type DeviceListInfo,
+  } from './lib/ipc';
   import { STRINGS } from './lib/strings';
 
-  type Tab = 'soundboard' | 'mic' | 'mixer' | 'routing';
+  type Tab = 'soundboard' | 'mic' | 'mixer' | 'eq' | 'routing' | 'settings';
 
   let activeTab = $state<Tab>('soundboard');
   let status = $state('Ready.');
   let soundboardVirtualConfigured = $state(false);
+  let reloadToken = $state(0);
+  let deviceDetails = $state<AudioDeviceDescriptor[]>([]);
+  let unlistenDevices: UnlistenFn | null = null;
 
   let devices = $state<DeviceListInfo>({
     inputs: [],
@@ -23,13 +34,31 @@
 
   async function refreshDevices() {
     try {
-      devices = await audioDevices();
+      const [list, details] = await Promise.all([audioDevices(), audioDeviceDetails()]);
+      devices = list;
+      deviceDetails = details;
     } catch (error) {
       status = `Device list failed: ${error}`;
     }
   }
 
-  onMount(refreshDevices);
+  async function reloadAll() {
+    await refreshDevices();
+    reloadToken += 1;
+  }
+
+  onMount(() => {
+    void refreshDevices();
+    void (async () => {
+      unlistenDevices = await listen('audio-devices-changed', () => {
+        void refreshDevices();
+      });
+    })();
+  });
+
+  onDestroy(() => {
+    if (unlistenDevices) unlistenDevices();
+  });
 </script>
 
 <main>
@@ -50,37 +79,53 @@
       <button class:active={activeTab === 'mixer'} onclick={() => (activeTab = 'mixer')}>
         {STRINGS.tabs.mixer}
       </button>
+      <button class:active={activeTab === 'eq'} onclick={() => (activeTab = 'eq')}>
+        {STRINGS.tabs.eq}
+      </button>
       <button class:active={activeTab === 'routing'} onclick={() => (activeTab = 'routing')}>
         {STRINGS.tabs.routing}
+      </button>
+      <button class:active={activeTab === 'settings'} onclick={() => (activeTab = 'settings')}>
+        {STRINGS.tabs.settings}
       </button>
     </nav>
   </header>
 
-  <div class:hidden={activeTab !== 'soundboard'}>
-    <SoundGrid onStatus={(msg) => (status = msg)} />
-  </div>
+  {#key reloadToken}
+    <div class:hidden={activeTab !== 'soundboard'}>
+      <SoundGrid onStatus={(msg) => (status = msg)} />
+    </div>
 
-  <div class:hidden={activeTab !== 'mic'}>
-    <MicStudio
-      {devices}
-      {soundboardVirtualConfigured}
-      active={activeTab === 'mic'}
-      onStatus={(msg) => (status = msg)}
-    />
-  </div>
+    <div class:hidden={activeTab !== 'mic'}>
+      <MicStudio
+        {devices}
+        {soundboardVirtualConfigured}
+        active={activeTab === 'mic'}
+        onStatus={(msg) => (status = msg)}
+      />
+    </div>
 
-  <div class:hidden={activeTab !== 'routing'}>
-    <RoutingSetup
-      {devices}
-      onRefreshDevices={refreshDevices}
-      onVirtualConfigured={(configured) => (soundboardVirtualConfigured = configured)}
-      onStatus={(msg) => (status = msg)}
-    />
-  </div>
+    <div class:hidden={activeTab !== 'routing'}>
+      <RoutingSetup
+        {devices}
+        onRefreshDevices={refreshDevices}
+        onVirtualConfigured={(configured) => (soundboardVirtualConfigured = configured)}
+        onStatus={(msg) => (status = msg)}
+      />
+    </div>
 
-  <div class:hidden={activeTab !== 'mixer'}>
-    <AppMixer active={activeTab === 'mixer'} onStatus={(msg) => (status = msg)} />
-  </div>
+    <div class:hidden={activeTab !== 'mixer'}>
+      <AppMixer active={activeTab === 'mixer'} onStatus={(msg) => (status = msg)} />
+    </div>
+
+    <div class:hidden={activeTab !== 'eq'}>
+      <EqEditor {deviceDetails} onStatus={(msg) => (status = msg)} />
+    </div>
+
+    <div class:hidden={activeTab !== 'settings'}>
+      <SettingsBackup onReloadAll={reloadAll} onStatus={(msg) => (status = msg)} />
+    </div>
+  {/key}
 
   <footer class="status-bar">{status}</footer>
 </main>

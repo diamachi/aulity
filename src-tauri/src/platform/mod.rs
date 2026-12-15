@@ -5,6 +5,7 @@ pub mod macos;
 
 use std::collections::{BTreeMap, HashMap};
 
+use aulity_engine::eq::EqProfile;
 use serde::Serialize;
 
 use crate::db::AppPref;
@@ -14,6 +15,19 @@ use crate::db::AppPref;
 pub const MAX_APP_VOLUME: f32 = 4.0;
 #[cfg(not(target_os = "macos"))]
 pub const MAX_APP_VOLUME: f32 = 1.0;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioDeviceDescriptor {
+    pub uid: String,
+    pub name: String,
+    pub transport: String,
+    pub is_input: bool,
+    pub is_output: bool,
+    pub is_default_input: bool,
+    pub is_default_output: bool,
+    pub sample_rate: u32,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -185,26 +199,52 @@ pub fn merge_prefs(mut active: Vec<AudioApp>, prefs: &HashMap<String, AppPref>) 
     active
 }
 
-/// Coordinates per-app preferences, live macOS process taps, and Safe Mode.
+/// Coordinates per-app preferences, live macOS process taps, active EQ, and Safe Mode.
 pub struct AppMixer {
     prefs: HashMap<String, AppPref>,
+    active_eq: EqProfile,
     safe_mode: bool,
     #[cfg(target_os = "macos")]
     taps: HashMap<String, macos::TapSession>,
 }
 
 impl AppMixer {
-    pub fn new(saved_prefs: Vec<AppPref>) -> Self {
+    pub fn new(saved_prefs: Vec<AppPref>, initial_eq: EqProfile) -> Self {
         let prefs = saved_prefs
             .into_iter()
             .map(|pref| (pref.app_id.clone(), pref))
             .collect();
         Self {
             prefs,
+            active_eq: initial_eq,
             safe_mode: false,
             #[cfg(target_os = "macos")]
             taps: HashMap::new(),
         }
+    }
+
+    pub fn set_eq_profile(&mut self, profile: EqProfile) {
+        self.active_eq = profile;
+        #[cfg(target_os = "macos")]
+        for tap in self.taps.values() {
+            tap.set_eq(&self.active_eq);
+        }
+    }
+
+    /// Drops active taps so the next reconciliation re-binds them to the current default output.
+    pub fn reset_taps(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.taps.clear();
+    }
+
+    /// Replaces the in-memory app preferences (used after backup import or factory reset).
+    pub fn replace_prefs(&mut self, saved_prefs: Vec<AppPref>) {
+        self.prefs = saved_prefs
+            .into_iter()
+            .map(|pref| (pref.app_id.clone(), pref))
+            .collect();
+        #[cfg(target_os = "macos")]
+        self.taps.clear();
     }
 
     pub fn set_safe_mode(&mut self, enabled: bool) {
@@ -316,7 +356,12 @@ impl AppMixer {
 
             if needs_restart {
                 self.taps.remove(&app.app_id);
-                match macos::TapSession::start(&app.pids, effective_gain) {
+                match macos::TapSession::start(
+                    &app.pids,
+                    &app.bundle_id,
+                    effective_gain,
+                    &self.active_eq,
+                ) {
                     Ok(tap) => {
                         app.peak = tap.peak();
                         self.taps.insert(app.app_id.clone(), tap);
@@ -344,6 +389,55 @@ fn discover_active_apps() -> Result<Vec<AudioApp>, String> {
     #[cfg(not(target_os = "macos"))]
     {
         Ok(Vec::new())
+    }
+}
+
+pub fn list_audio_devices() -> Result<Vec<AudioDeviceDescriptor>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::list_audio_devices()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+pub fn open_privacy_settings(pane: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let target = match pane {
+            "audio_capture" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+            }
+            "microphone" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+            }
+            other => return Err(format!("unknown privacy pane: {other}")),
+        };
+        std::process::Command::new("open")
+            .arg(target)
+            .status()
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pane;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub type DeviceWatcher = macos::DeviceWatcher;
+
+#[cfg(not(target_os = "macos"))]
+pub struct DeviceWatcher;
+
+#[cfg(not(target_os = "macos"))]
+impl DeviceWatcher {
+    pub fn start(_on_change: impl Fn() + Send + 'static) -> Result<Self, String> {
+        Ok(Self)
     }
 }
 
@@ -473,7 +567,7 @@ mod tests {
 
     #[test]
     fn mixer_safe_mode_and_volume_clamping_preserve_prefs() {
-        let mut mixer = AppMixer::new(Vec::new());
+        let mut mixer = AppMixer::new(Vec::new(), EqProfile::default());
         let pref = mixer.set_volume("com.spotify.client", "Spotify", 99.0);
         assert_eq!(pref.volume, MAX_APP_VOLUME);
 

@@ -1,3 +1,4 @@
+mod backup;
 mod db;
 mod platform;
 
@@ -13,16 +14,17 @@ use std::{
 
 use aulity_engine::{
     decode::{decode_file, to_canonical},
+    eq::{self, EqBand, EqFilterType, EqProfile},
     format::SAMPLE_RATE,
     mic::{self, GateSettings, MicSettings, MicStudio, NoiseSuppressionSettings},
-    player::{Clip, RetriggerMode},
+    player::{AudioHandle, Clip, RetriggerMode},
     soundboard::{RouteTarget, Soundboard},
 };
-use db::{AppPref, Database, StoredClip};
-use platform::{AppMixer, AppMixerSnapshot};
-use serde::Serialize;
+use db::{AppPref, Database, DeviceProfile, StoredClip};
+use platform::{AppMixer, AppMixerSnapshot, AudioDeviceDescriptor, DeviceWatcher};
+use serde::{Deserialize, Serialize};
 use tauri::{
-    AppHandle, Manager, State, WindowEvent,
+    AppHandle, Emitter, Manager, State, WindowEvent,
     menu::{CheckMenuItem, Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
@@ -31,11 +33,41 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 const SETTING_SOUNDBOARD_ENABLED: &str = "soundboard_enabled";
 const SETTING_PANIC_HOTKEY: &str = "panic_hotkey";
+const SETTING_SOUNDBOARD_ROUTING: &str = "soundboard_routing";
+const SETTING_MIC_MUTE_HOTKEY: &str = "mic_mute_hotkey";
+const SETTING_MIC_PTT_HOTKEY: &str = "mic_ptt_hotkey";
+const SETTING_MIC_PTT_MODE: &str = "mic_ptt_mode";
+const SETTING_MIC_SETTINGS: &str = "mic_settings";
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedMicConfig {
+    input: String,
+    output: Option<String>,
+    gain_db: f32,
+    hpf_hz: Option<u32>,
+    noise_suppression_strength: Option<f32>,
+    gate_threshold_db: Option<f32>,
+    gate_release_ms: Option<u32>,
+    channel: Option<String>,
+    self_monitor: Option<bool>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedRoutingConfig {
+    monitor_device: Option<String>,
+    virtual_device: Option<String>,
+    monitor_gain: f32,
+    virtual_gain: f32,
+}
 
 #[derive(Clone, Copy)]
 enum HotkeyAction {
     PlayClip(u64),
     StopAll,
+    ToggleMicMute,
+    PushToTalk,
 }
 
 /// UI-facing state. The database connection is `!Sync`, so it lives behind a mutex.
@@ -44,34 +76,75 @@ struct AppState {
     soundboard: Mutex<Option<Soundboard>>,
     soundboard_enabled: AtomicBool,
     mic: Mutex<Option<MicStudio>>,
+    mic_muted: AtomicBool,
+    mic_ptt_mode: AtomicBool,
+    mic_mute_menu: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
+    test_player: AudioHandle,
     mixer: Mutex<AppMixer>,
     safe_mode_menu: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
     hotkeys: Mutex<HashMap<u32, HotkeyAction>>,
+    last_default_output: Mutex<Option<String>>,
+    _device_watcher: Mutex<Option<DeviceWatcher>>,
 }
 
 impl AppState {
     fn new(db: Database) -> Self {
         let saved_prefs = db.list_app_prefs().unwrap_or_default();
+        let default_output = default_output_key();
+        let initial_eq = default_output
+            .as_deref()
+            .and_then(|key| load_device_eq_from_db(&db, key))
+            .unwrap_or_default();
         let enabled = db
             .get_setting(SETTING_SOUNDBOARD_ENABLED)
             .ok()
             .flatten()
             .as_deref()
             != Some("false");
+        let ptt_mode = db
+            .get_setting(SETTING_MIC_PTT_MODE)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("true");
         // Skip spawning soundboard threads and memory when the master switch is off.
         let soundboard = if enabled {
-            Soundboard::spawn().ok()
+            let sb = Soundboard::spawn().ok();
+            if let Some(ref board) = sb
+                && let Ok(Some(raw)) = db.get_setting(SETTING_SOUNDBOARD_ROUTING)
+                && let Ok(cfg) = serde_json::from_str::<SavedRoutingConfig>(&raw)
+            {
+                let _ = board.set_bus_devices(cfg.monitor_device, cfg.virtual_device);
+                let _ = board.set_bus_gains(cfg.monitor_gain, cfg.virtual_gain);
+            }
+            sb
         } else {
             None
         };
+        if let Ok(descriptors) = platform::list_audio_devices() {
+            for dev in descriptors {
+                let _ = db.upsert_device_profile(
+                    &dev.uid,
+                    &dev.name,
+                    &dev.transport,
+                    Some(dev.sample_rate),
+                );
+            }
+        }
         Self {
             db: Mutex::new(db),
             soundboard: Mutex::new(soundboard),
             soundboard_enabled: AtomicBool::new(enabled),
             mic: Mutex::new(None),
-            mixer: Mutex::new(AppMixer::new(saved_prefs)),
+            mic_muted: AtomicBool::new(ptt_mode),
+            mic_ptt_mode: AtomicBool::new(ptt_mode),
+            mic_mute_menu: Mutex::new(None),
+            test_player: AudioHandle::spawn(),
+            mixer: Mutex::new(AppMixer::new(saved_prefs, initial_eq)),
             safe_mode_menu: Mutex::new(None),
             hotkeys: Mutex::new(HashMap::new()),
+            last_default_output: Mutex::new(default_output),
+            _device_watcher: Mutex::new(None),
         }
     }
 
@@ -287,26 +360,24 @@ fn sync_soundboard_hotkeys(app: &AppHandle) -> Result<(), String> {
         .map_err(|error| error.to_string())?
         .clear();
 
-    if !state.soundboard_enabled.load(Ordering::Relaxed) {
-        return Ok(());
-    }
-
-    let (clips, panic_hotkey) = {
+    let (clips, panic_hotkey, mic_mute_hotkey, mic_ptt_hotkey) = {
         let db = state.db()?;
-        (db.list_clips()?, db.get_setting(SETTING_PANIC_HOTKEY)?)
+        (
+            db.list_clips()?,
+            db.get_setting(SETTING_PANIC_HOTKEY)?,
+            db.get_setting(SETTING_MIC_MUTE_HOTKEY)?,
+            db.get_setting(SETTING_MIC_PTT_HOTKEY)?,
+        )
     };
 
     let mut actions = HashMap::new();
-    if let Some(panic) = panic_hotkey.filter(|s| !s.trim().is_empty()) {
-        let shortcut = parse_shortcut(panic.trim())?;
-        app.global_shortcut()
-            .register(shortcut)
-            .map_err(|error| error.to_string())?;
-        actions.insert(shortcut.id(), HotkeyAction::StopAll);
-    }
 
-    for clip in clips {
-        let Some(hotkey) = clip.hotkey.filter(|s| !s.trim().is_empty()) else {
+    // Mic mute and push-to-talk stay active even when the Soundboard master switch is off.
+    for (maybe_hotkey, action) in [
+        (mic_mute_hotkey, HotkeyAction::ToggleMicMute),
+        (mic_ptt_hotkey, HotkeyAction::PushToTalk),
+    ] {
+        let Some(hotkey) = maybe_hotkey.filter(|s| !s.trim().is_empty()) else {
             continue;
         };
         let shortcut = parse_shortcut(hotkey.trim())?;
@@ -316,7 +387,34 @@ fn sync_soundboard_hotkeys(app: &AppHandle) -> Result<(), String> {
         app.global_shortcut()
             .register(shortcut)
             .map_err(|error| error.to_string())?;
-        actions.insert(shortcut.id(), HotkeyAction::PlayClip(clip.id));
+        actions.insert(shortcut.id(), action);
+    }
+
+    if state.soundboard_enabled.load(Ordering::Relaxed) {
+        if let Some(panic) = panic_hotkey.filter(|s| !s.trim().is_empty()) {
+            let shortcut = parse_shortcut(panic.trim())?;
+            if actions.contains_key(&shortcut.id()) {
+                return Err(format!("duplicate hotkey {panic:?}"));
+            }
+            app.global_shortcut()
+                .register(shortcut)
+                .map_err(|error| error.to_string())?;
+            actions.insert(shortcut.id(), HotkeyAction::StopAll);
+        }
+
+        for clip in clips {
+            let Some(hotkey) = clip.hotkey.filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            let shortcut = parse_shortcut(hotkey.trim())?;
+            if actions.contains_key(&shortcut.id()) {
+                return Err(format!("duplicate hotkey {hotkey:?}"));
+            }
+            app.global_shortcut()
+                .register(shortcut)
+                .map_err(|error| error.to_string())?;
+            actions.insert(shortcut.id(), HotkeyAction::PlayClip(clip.id));
+        }
     }
 
     *state.hotkeys.lock().map_err(|error| error.to_string())? = actions;
@@ -404,10 +502,20 @@ fn configure_soundboard_routing(
     virtual_gain: f32,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let saved = SavedRoutingConfig {
+        monitor_device: monitor_device.clone(),
+        virtual_device: virtual_device.clone(),
+        monitor_gain,
+        virtual_gain,
+    };
     state.with_audio(|audio| {
         audio.set_bus_devices(monitor_device, virtual_device)?;
         audio.set_bus_gains(monitor_gain, virtual_gain)
-    })
+    })?;
+    if let Ok(json) = serde_json::to_string(&saved) {
+        let _ = state.db()?.set_setting(SETTING_SOUNDBOARD_ROUTING, &json);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -494,6 +602,17 @@ fn start_mic(
     self_monitor: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let saved_mic = SavedMicConfig {
+        input: input.clone(),
+        output: output.clone(),
+        gain_db,
+        hpf_hz,
+        noise_suppression_strength,
+        gate_threshold_db,
+        gate_release_ms,
+        channel: channel.clone(),
+        self_monitor,
+    };
     let noise_suppression = noise_suppression_strength
         .filter(|strength| *strength > 0.0)
         .map(|strength| NoiseSuppressionSettings { strength });
@@ -540,8 +659,132 @@ fn start_mic(
         }
     };
 
+    studio.set_muted(state.mic_muted.load(Ordering::Relaxed));
     *state.mic()? = Some(studio);
+    if let Ok(json) = serde_json::to_string(&saved_mic) {
+        let _ = state.db()?.set_setting(SETTING_MIC_SETTINGS, &json);
+    }
     Ok(())
+}
+
+#[tauri::command]
+fn get_mic_settings(state: State<'_, AppState>) -> Result<Option<SavedMicConfig>, String> {
+    let Some(raw) = state.db()?.get_setting(SETTING_MIC_SETTINGS)? else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_str(&raw).ok())
+}
+
+fn set_mic_mute_state(app: &AppHandle, muted: bool) {
+    let state = app.state::<AppState>();
+    state.mic_muted.store(muted, Ordering::Relaxed);
+    if let Ok(guard) = state.mic()
+        && let Some(studio) = guard.as_ref()
+    {
+        studio.set_muted(muted);
+    }
+    if let Ok(guard) = state.mic_mute_menu.lock()
+        && let Some(item) = guard.as_ref()
+    {
+        let _ = item.set_checked(muted);
+    }
+    let _ = app.emit("mic-state-changed", muted);
+}
+
+#[tauri::command]
+fn set_mic_muted(muted: bool, app: AppHandle) -> Result<(), String> {
+    set_mic_mute_state(&app, muted);
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MicHotkeysInfo {
+    mute_hotkey: Option<String>,
+    ptt_hotkey: Option<String>,
+    ptt_mode: bool,
+}
+
+#[tauri::command]
+fn get_mic_hotkeys(state: State<'_, AppState>) -> Result<MicHotkeysInfo, String> {
+    let db = state.db()?;
+    Ok(MicHotkeysInfo {
+        mute_hotkey: db
+            .get_setting(SETTING_MIC_MUTE_HOTKEY)?
+            .filter(|s| !s.is_empty()),
+        ptt_hotkey: db
+            .get_setting(SETTING_MIC_PTT_HOTKEY)?
+            .filter(|s| !s.is_empty()),
+        ptt_mode: state.mic_ptt_mode.load(Ordering::Relaxed),
+    })
+}
+
+#[tauri::command]
+fn set_mic_hotkeys(
+    mute_hotkey: Option<String>,
+    ptt_hotkey: Option<String>,
+    ptt_mode: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let norm_mute = mute_hotkey
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let norm_ptt = ptt_hotkey
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        if let Some(ref s) = norm_mute {
+            parse_shortcut(s)?;
+        }
+        if let Some(ref s) = norm_ptt {
+            parse_shortcut(s)?;
+        }
+    }
+
+    {
+        let db = state.db()?;
+        db.set_setting(SETTING_MIC_MUTE_HOTKEY, norm_mute.as_deref().unwrap_or(""))?;
+        db.set_setting(SETTING_MIC_PTT_HOTKEY, norm_ptt.as_deref().unwrap_or(""))?;
+        db.set_setting(
+            SETTING_MIC_PTT_MODE,
+            if ptt_mode { "true" } else { "false" },
+        )?;
+    }
+    state.mic_ptt_mode.store(ptt_mode, Ordering::Relaxed);
+    // In PTT mode the mic rests muted until the PTT key is held.
+    set_mic_mute_state(&app, ptt_mode);
+    sync_soundboard_hotkeys(&app)
+}
+
+#[tauri::command]
+fn start_mic_test_recording(state: State<'_, AppState>) -> Result<(), String> {
+    let guard = state.mic()?;
+    let studio = guard
+        .as_ref()
+        .ok_or_else(|| "start the mic before recording a test".to_string())?;
+    studio.start_test_recording()
+}
+
+#[tauri::command]
+fn play_mic_test_recording(state: State<'_, AppState>) -> Result<f64, String> {
+    let audio = {
+        let guard = state.mic()?;
+        let studio = guard
+            .as_ref()
+            .ok_or_else(|| "mic is not running".to_string())?;
+        studio.finish_test_recording()?
+    };
+    let seconds = audio.frames() as f64 / SAMPLE_RATE as f64;
+    state.test_player.play(Arc::new(Clip::new(audio)), 1.0)?;
+    Ok(seconds)
+}
+
+#[tauri::command]
+fn stop_mic_test_recording(state: State<'_, AppState>) -> Result<(), String> {
+    state.test_player.stop()
 }
 
 #[tauri::command]
@@ -555,6 +798,7 @@ fn stop_mic(state: State<'_, AppState>) -> Result<(), String> {
 #[serde(rename_all = "camelCase")]
 struct MeterInfo {
     running: bool,
+    muted: bool,
     rms: f32,
     peak: f32,
 }
@@ -562,17 +806,20 @@ struct MeterInfo {
 #[tauri::command]
 fn mic_meter(state: State<'_, AppState>) -> Result<MeterInfo, String> {
     let guard = state.mic()?;
+    let muted = state.mic_muted.load(Ordering::Relaxed);
     Ok(match guard.as_ref() {
         Some(studio) => {
             let meter = studio.meter();
             MeterInfo {
                 running: true,
+                muted: studio.is_muted(),
                 rms: meter.rms(),
                 peak: meter.peak(),
             }
         }
         None => MeterInfo {
             running: false,
+            muted,
             rms: 0.0,
             peak: 0.0,
         },
@@ -646,6 +893,481 @@ fn set_app_mixer_safe_mode(enabled: bool, state: State<'_, AppState>) -> Result<
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum EqFilterTypeDto {
+    Peaking,
+    LowShelf,
+    HighShelf,
+}
+
+impl From<EqFilterType> for EqFilterTypeDto {
+    fn from(value: EqFilterType) -> Self {
+        match value {
+            EqFilterType::Peaking => Self::Peaking,
+            EqFilterType::LowShelf => Self::LowShelf,
+            EqFilterType::HighShelf => Self::HighShelf,
+        }
+    }
+}
+
+impl From<EqFilterTypeDto> for EqFilterType {
+    fn from(value: EqFilterTypeDto) -> Self {
+        match value {
+            EqFilterTypeDto::Peaking => Self::Peaking,
+            EqFilterTypeDto::LowShelf => Self::LowShelf,
+            EqFilterTypeDto::HighShelf => Self::HighShelf,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EqBandDto {
+    filter_type: EqFilterTypeDto,
+    freq_hz: f32,
+    gain_db: f32,
+    q: f32,
+    enabled: bool,
+}
+
+impl From<EqBand> for EqBandDto {
+    fn from(band: EqBand) -> Self {
+        Self {
+            filter_type: band.filter_type.into(),
+            freq_hz: band.freq_hz,
+            gain_db: band.gain_db,
+            q: band.q,
+            enabled: band.enabled,
+        }
+    }
+}
+
+impl From<EqBandDto> for EqBand {
+    fn from(band: EqBandDto) -> Self {
+        Self {
+            filter_type: band.filter_type.into(),
+            freq_hz: band.freq_hz,
+            gain_db: band.gain_db,
+            q: band.q,
+            enabled: band.enabled,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EqProfileDto {
+    name: String,
+    preamp_db: f32,
+    auto_preamp: bool,
+    bypass: bool,
+    bands: Vec<EqBandDto>,
+}
+
+impl From<EqProfile> for EqProfileDto {
+    fn from(profile: EqProfile) -> Self {
+        Self {
+            name: profile.name,
+            preamp_db: profile.preamp_db,
+            auto_preamp: profile.auto_preamp,
+            bypass: profile.bypass,
+            bands: profile.bands.into_iter().map(EqBandDto::from).collect(),
+        }
+    }
+}
+
+impl From<EqProfileDto> for EqProfile {
+    fn from(profile: EqProfileDto) -> Self {
+        Self {
+            name: profile.name,
+            preamp_db: profile.preamp_db,
+            auto_preamp: profile.auto_preamp,
+            bypass: profile.bypass,
+            bands: profile.bands.into_iter().map(EqBand::from).collect(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EqPresetEntry {
+    profile: EqProfileDto,
+    built_in: bool,
+    raw_text: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EqCurvePoint {
+    freq_hz: f32,
+    db: f32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeviceEqState {
+    device_key: String,
+    profile: EqProfileDto,
+    effective_preamp_db: f32,
+    curve: Vec<EqCurvePoint>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportedEqPreview {
+    profile: EqProfileDto,
+    raw_text: String,
+    effective_preamp_db: f32,
+    curve: Vec<EqCurvePoint>,
+}
+
+fn default_output_key() -> Option<String> {
+    if let Ok(devices) = platform::list_audio_devices()
+        && let Some(default) = devices.into_iter().find(|d| d.is_default_output)
+    {
+        return Some(default.uid);
+    }
+    mic::device_list().ok().and_then(|list| list.default_output)
+}
+
+fn load_device_eq_from_db(db: &Database, device_key: &str) -> Option<EqProfile> {
+    db.get_device_eq(device_key)
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str::<EqProfileDto>(&json).ok())
+        .map(EqProfile::from)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeviceProfileDto {
+    device_uid: String,
+    name: String,
+    transport: String,
+    role: Option<String>,
+    preferred_rate: Option<u32>,
+    last_seen: String,
+}
+
+impl From<DeviceProfile> for DeviceProfileDto {
+    fn from(profile: DeviceProfile) -> Self {
+        Self {
+            device_uid: profile.device_uid,
+            name: profile.name,
+            transport: profile.transport,
+            role: profile.role,
+            preferred_rate: profile.preferred_rate,
+            last_seen: profile.last_seen,
+        }
+    }
+}
+
+#[tauri::command]
+fn audio_device_details(state: State<'_, AppState>) -> Result<Vec<AudioDeviceDescriptor>, String> {
+    let devices = platform::list_audio_devices()?;
+    let db = state.db()?;
+    for dev in &devices {
+        db.upsert_device_profile(&dev.uid, &dev.name, &dev.transport, Some(dev.sample_rate))?;
+    }
+    Ok(devices)
+}
+
+#[tauri::command]
+fn list_device_profiles(state: State<'_, AppState>) -> Result<Vec<DeviceProfileDto>, String> {
+    Ok(state
+        .db()?
+        .list_device_profiles()?
+        .into_iter()
+        .map(DeviceProfileDto::from)
+        .collect())
+}
+
+#[tauri::command]
+fn set_device_role(
+    device_uid: String,
+    role: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.db()?.set_device_role(&device_uid, role.as_deref())
+}
+
+fn handle_audio_devices_changed(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if let Ok(devices) = platform::list_audio_devices()
+        && let Ok(db) = state.db()
+    {
+        for dev in &devices {
+            let _ = db.upsert_device_profile(
+                &dev.uid,
+                &dev.name,
+                &dev.transport,
+                Some(dev.sample_rate),
+            );
+        }
+    }
+
+    let new_default = default_output_key();
+    let changed_default = {
+        let mut last = state.last_default_output.lock().ok();
+        match last.as_deref_mut() {
+            Some(prev) if *prev != new_default => {
+                *prev = new_default.clone();
+                true
+            }
+            _ => false,
+        }
+    };
+
+    if changed_default {
+        let next_eq = new_default
+            .as_deref()
+            .and_then(|key| {
+                state
+                    .db()
+                    .ok()
+                    .and_then(|db| load_device_eq_from_db(&db, key))
+            })
+            .unwrap_or_default();
+        if let Ok(mut mixer) = state.mixer() {
+            // Reset taps so active tapped apps re-bind to the new default output device.
+            mixer.reset_taps();
+            mixer.set_eq_profile(next_eq);
+        }
+    }
+
+    if let Some(raw) = state
+        .db()
+        .ok()
+        .and_then(|db| db.get_setting(SETTING_SOUNDBOARD_ROUTING).ok().flatten())
+        && let Ok(cfg) = serde_json::from_str::<SavedRoutingConfig>(&raw)
+    {
+        let _ = state.with_audio(|audio| {
+            let _ = audio.set_bus_devices(cfg.monitor_device, cfg.virtual_device);
+            audio.set_bus_gains(cfg.monitor_gain, cfg.virtual_gain)
+        });
+    }
+
+    let _ = app.emit("audio-devices-changed", new_default);
+}
+
+fn build_curve(profile: &EqProfile) -> Vec<EqCurvePoint> {
+    eq::curve_points(profile, eq::default_sample_rate())
+        .into_iter()
+        .map(|(freq_hz, db)| EqCurvePoint { freq_hz, db })
+        .collect()
+}
+
+#[tauri::command]
+fn list_eq_presets(state: State<'_, AppState>) -> Result<Vec<EqPresetEntry>, String> {
+    let mut presets: Vec<EqPresetEntry> = eq::built_in_presets()
+        .into_iter()
+        .map(|profile| EqPresetEntry {
+            profile: profile.into(),
+            built_in: true,
+            raw_text: None,
+        })
+        .collect();
+
+    for stored in state.db()?.list_eq_presets()? {
+        if let Ok(profile) = serde_json::from_str::<EqProfileDto>(&stored.profile_json) {
+            presets.push(EqPresetEntry {
+                profile,
+                built_in: false,
+                raw_text: stored.raw_text,
+            });
+        }
+    }
+    Ok(presets)
+}
+
+#[tauri::command]
+fn get_device_eq(device_key: String, state: State<'_, AppState>) -> Result<DeviceEqState, String> {
+    let profile = match state.db()?.get_device_eq(&device_key)? {
+        Some(json) => {
+            serde_json::from_str::<EqProfileDto>(&json).map_err(|error| error.to_string())?
+        }
+        None => EqProfile::default().into(),
+    };
+    let engine_profile = EqProfile::from(profile.clone());
+    Ok(DeviceEqState {
+        device_key,
+        profile,
+        effective_preamp_db: engine_profile.effective_preamp_db(eq::default_sample_rate() as f32),
+        curve: build_curve(&engine_profile),
+    })
+}
+
+#[tauri::command]
+fn set_device_eq(
+    device_key: String,
+    profile: EqProfileDto,
+    state: State<'_, AppState>,
+) -> Result<DeviceEqState, String> {
+    let json = serde_json::to_string(&profile).map_err(|error| error.to_string())?;
+    state.db()?.set_device_eq(&device_key, &json)?;
+
+    let engine_profile = EqProfile::from(profile.clone());
+    if default_output_key().as_deref() == Some(device_key.as_str()) {
+        state.mixer()?.set_eq_profile(engine_profile.clone());
+    }
+
+    Ok(DeviceEqState {
+        device_key,
+        profile,
+        effective_preamp_db: engine_profile.effective_preamp_db(eq::default_sample_rate() as f32),
+        curve: build_curve(&engine_profile),
+    })
+}
+
+#[tauri::command]
+fn save_eq_preset(
+    profile: EqProfileDto,
+    raw_text: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let json = serde_json::to_string(&profile).map_err(|error| error.to_string())?;
+    state
+        .db()?
+        .upsert_eq_preset(&profile.name, &json, raw_text.as_deref())
+}
+
+#[tauri::command]
+fn delete_eq_preset(name: String, state: State<'_, AppState>) -> Result<(), String> {
+    state.db()?.delete_eq_preset(&name)
+}
+
+#[tauri::command]
+fn import_parametric_eq_file(path: String) -> Result<ImportedEqPreview, String> {
+    let raw_text = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    let name = Path::new(&path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Imported EQ".to_string());
+    let engine_profile = eq::parse_parametric_eq(&raw_text, &name)?;
+    Ok(ImportedEqPreview {
+        effective_preamp_db: engine_profile.effective_preamp_db(eq::default_sample_rate() as f32),
+        curve: build_curve(&engine_profile),
+        profile: engine_profile.into(),
+        raw_text,
+    })
+}
+
+#[tauri::command]
+fn preview_eq_curve(profile: EqProfileDto) -> Vec<EqCurvePoint> {
+    build_curve(&EqProfile::from(profile))
+}
+
+#[tauri::command]
+fn open_privacy_settings(pane: String) -> Result<(), String> {
+    platform::open_privacy_settings(&pane)
+}
+
+#[tauri::command]
+fn relaunch_app(app: AppHandle) {
+    app.restart();
+}
+
+fn available_device_keys() -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Ok(devices) = platform::list_audio_devices() {
+        for dev in devices {
+            keys.push(dev.uid);
+            keys.push(dev.name);
+        }
+    }
+    keys
+}
+
+#[tauri::command]
+fn export_backup_file(path: String, state: State<'_, AppState>) -> Result<(), String> {
+    let db = state.db()?;
+    let json = backup::export_backup(&db)?;
+    std::fs::write(&path, json).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn preview_backup_file(path: String) -> Result<backup::BackupPreview, String> {
+    let json = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    let keys = available_device_keys();
+    let (_, preview) = backup::parse_and_preview(&json, &keys)?;
+    Ok(preview)
+}
+
+#[tauri::command]
+fn import_backup_file(
+    path: String,
+    merge: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<backup::BackupPreview, String> {
+    let json = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    let keys = available_device_keys();
+    let preview = {
+        let db = state.db()?;
+        backup::apply_backup(&db, &json, merge, &keys)?
+    };
+    reload_runtime_from_db(&app, &state)?;
+    Ok(preview)
+}
+
+#[tauri::command]
+fn reset_to_defaults(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    clear_mic_aux_feeds(&state);
+    state.mic()?.take();
+    state.db()?.clear_all_data()?;
+    reload_runtime_from_db(&app, &state)
+}
+
+fn reload_runtime_from_db(app: &AppHandle, state: &AppState) -> Result<(), String> {
+    let (saved_prefs, initial_eq, enabled, ptt_mode, routing_raw) = {
+        let db = state.db()?;
+        let saved_prefs = db.list_app_prefs()?;
+        let initial_eq = default_output_key()
+            .as_deref()
+            .and_then(|key| load_device_eq_from_db(&db, key))
+            .unwrap_or_default();
+        let enabled = db.get_setting(SETTING_SOUNDBOARD_ENABLED)?.as_deref() != Some("false");
+        let ptt_mode = db.get_setting(SETTING_MIC_PTT_MODE)?.as_deref() == Some("true");
+        let routing_raw = db.get_setting(SETTING_SOUNDBOARD_ROUTING)?;
+        (saved_prefs, initial_eq, enabled, ptt_mode, routing_raw)
+    };
+
+    {
+        let mut mixer = state.mixer()?;
+        mixer.replace_prefs(saved_prefs);
+        mixer.set_eq_profile(initial_eq);
+        mixer.set_safe_mode(false);
+    }
+
+    state.mic_ptt_mode.store(ptt_mode, Ordering::Relaxed);
+    set_mic_mute_state(app, ptt_mode);
+
+    state.soundboard_enabled.store(enabled, Ordering::Relaxed);
+    if !enabled {
+        clear_mic_aux_feeds(state);
+        *state.soundboard.lock().map_err(|error| error.to_string())? = None;
+    } else {
+        {
+            let mut guard = state.soundboard.lock().map_err(|error| error.to_string())?;
+            if guard.is_none() {
+                *guard = Some(Soundboard::spawn()?);
+            }
+        }
+        if let Some(raw) = routing_raw
+            && let Ok(cfg) = serde_json::from_str::<SavedRoutingConfig>(&raw)
+        {
+            let _ = state.with_audio(|audio| {
+                let _ = audio.set_bus_devices(cfg.monitor_device, cfg.virtual_device);
+                audio.set_bus_gains(cfg.monitor_gain, cfg.virtual_gain)
+            });
+        }
+        let _ = restore_clips_with(state);
+    }
+
+    sync_soundboard_hotkeys(app)
+}
+
 fn toggle_main_window(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
         return;
@@ -661,6 +1383,15 @@ fn toggle_main_window(app: &AppHandle) {
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let show_hide = MenuItem::with_id(app, "show_hide", "Show / Hide Aulity", true, None::<&str>)?;
     let stop_all_item = MenuItem::with_id(app, "stop_all", "Stop All Sounds", true, None::<&str>)?;
+    let initial_mic_muted = app.state::<AppState>().mic_muted.load(Ordering::Relaxed);
+    let mute_mic_item = CheckMenuItem::with_id(
+        app,
+        "mute_mic",
+        "Mute Mic",
+        true,
+        initial_mic_muted,
+        None::<&str>,
+    )?;
     let safe_mode_item = CheckMenuItem::with_id(
         app,
         "safe_mode",
@@ -672,9 +1403,18 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
-        &[&show_hide, &stop_all_item, &safe_mode_item, &quit_item],
+        &[
+            &show_hide,
+            &stop_all_item,
+            &mute_mic_item,
+            &safe_mode_item,
+            &quit_item,
+        ],
     )?;
 
+    if let Ok(mut guard) = app.state::<AppState>().mic_mute_menu.lock() {
+        *guard = Some(mute_mic_item.clone());
+    }
     if let Ok(mut guard) = app.state::<AppState>().safe_mode_menu.lock() {
         *guard = Some(safe_mode_item.clone());
     }
@@ -687,6 +1427,10 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             "stop_all" => {
                 let state = app.state::<AppState>();
                 let _ = state.with_audio(|audio| audio.stop_all());
+            }
+            "mute_mic" => {
+                let muted = mute_mic_item.is_checked().unwrap_or(false);
+                set_mic_mute_state(app, muted);
             }
             "safe_mode" => {
                 let enabled = safe_mode_item.is_checked().unwrap_or(false);
@@ -724,23 +1468,34 @@ pub fn run() {
         builder = builder.plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
-                    if event.state != ShortcutState::Pressed {
-                        return;
-                    }
                     let state = app.state::<AppState>();
                     let action = state
                         .hotkeys
                         .lock()
                         .ok()
                         .and_then(|map| map.get(&shortcut.id()).copied());
-                    match action {
-                        Some(HotkeyAction::PlayClip(id)) => {
+                    match (action, event.state) {
+                        (Some(HotkeyAction::PlayClip(id)), ShortcutState::Pressed) => {
                             let _ = play_clip_by_id(&state, id, None);
                         }
-                        Some(HotkeyAction::StopAll) => {
+                        (Some(HotkeyAction::StopAll), ShortcutState::Pressed) => {
                             let _ = state.with_audio(|audio| audio.stop_all());
                         }
-                        None => {}
+                        (Some(HotkeyAction::ToggleMicMute), ShortcutState::Pressed) => {
+                            let next = !state.mic_muted.load(Ordering::Relaxed);
+                            set_mic_mute_state(app, next);
+                        }
+                        (Some(HotkeyAction::PushToTalk), ShortcutState::Pressed)
+                            if state.mic_ptt_mode.load(Ordering::Relaxed) =>
+                        {
+                            set_mic_mute_state(app, false);
+                        }
+                        (Some(HotkeyAction::PushToTalk), ShortcutState::Released)
+                            if state.mic_ptt_mode.load(Ordering::Relaxed) =>
+                        {
+                            set_mic_mute_state(app, true);
+                        }
+                        _ => {}
                     }
                 })
                 .build(),
@@ -759,6 +1514,14 @@ pub fn run() {
             std::thread::spawn(move || {
                 let _ = sync_soundboard_hotkeys(&handle);
             });
+
+            let watch_handle = app.handle().clone();
+            if let Ok(watcher) = DeviceWatcher::start(move || {
+                handle_audio_devices_changed(&watch_handle);
+            }) && let Ok(mut guard) = app.state::<AppState>()._device_watcher.lock()
+            {
+                *guard = Some(watcher);
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -783,15 +1546,38 @@ pub fn run() {
             stop_all,
             remove_clip,
             audio_devices,
+            audio_device_details,
+            list_device_profiles,
+            set_device_role,
             start_mic,
             stop_mic,
             mic_meter,
+            set_mic_muted,
+            get_mic_hotkeys,
+            set_mic_hotkeys,
+            get_mic_settings,
+            start_mic_test_recording,
+            play_mic_test_recording,
+            stop_mic_test_recording,
             list_audio_apps,
             set_app_volume,
             set_app_mute,
             set_app_ignored,
             set_app_pinned,
-            set_app_mixer_safe_mode
+            set_app_mixer_safe_mode,
+            list_eq_presets,
+            get_device_eq,
+            set_device_eq,
+            save_eq_preset,
+            delete_eq_preset,
+            import_parametric_eq_file,
+            preview_eq_curve,
+            open_privacy_settings,
+            relaunch_app,
+            export_backup_file,
+            preview_backup_file,
+            import_backup_file,
+            reset_to_defaults
         ])
         .run(tauri::generate_context!())
         .expect("error while running Aulity");

@@ -6,7 +6,7 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
@@ -20,6 +20,8 @@ use rtrb::{Consumer, Producer};
 use rubato::{FftFixedInOut, Resampler};
 
 use crate::{
+    decode::CanonicalAudio,
+    eq::Biquad,
     format::{CHANNELS, FRAME_SAMPLES_10MS, SAMPLE_RATE},
     mixer::soft_limit,
     player::choose_output_config,
@@ -62,45 +64,6 @@ impl Default for MicSettings {
             gate: None,
             channel: ChannelMode::Mix,
         }
-    }
-}
-
-/// RBJ high-pass biquad in transposed direct form II.
-#[derive(Debug)]
-struct Biquad {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
-    z1: f32,
-    z2: f32,
-}
-
-impl Biquad {
-    fn highpass(frequency: f32) -> Self {
-        let q = std::f32::consts::FRAC_1_SQRT_2;
-        let omega = 2.0 * std::f32::consts::PI * frequency / SAMPLE_RATE as f32;
-        let (sin, cos) = omega.sin_cos();
-        let alpha = sin / (2.0 * q);
-        let a0 = 1.0 + alpha;
-
-        Self {
-            b0: ((1.0 + cos) / 2.0) / a0,
-            b1: (-(1.0 + cos)) / a0,
-            b2: ((1.0 + cos) / 2.0) / a0,
-            a1: (-2.0 * cos) / a0,
-            a2: (1.0 - alpha) / a0,
-            z1: 0.0,
-            z2: 0.0,
-        }
-    }
-
-    fn process(&mut self, input: f32) -> f32 {
-        let output = self.b0 * input + self.z1;
-        self.z1 = self.b1 * input - self.a1 * output + self.z2;
-        self.z2 = self.b2 * input - self.a2 * output;
-        output
     }
 }
 
@@ -213,7 +176,9 @@ pub struct MicChain {
 impl MicChain {
     pub fn new(settings: &MicSettings) -> Self {
         Self {
-            highpass: settings.hpf_hz.map(|hz| Biquad::highpass(hz as f32)),
+            highpass: settings
+                .hpf_hz
+                .map(|hz| Biquad::highpass(hz as f32, SAMPLE_RATE as f32)),
             noise_suppressor: settings.noise_suppression.map(NoiseSuppressor::new),
             gate: settings.gate.map(NoiseGate::new),
             gain: 10.0_f32.powf(settings.gain_db / 20.0),
@@ -272,9 +237,15 @@ impl MicMeter {
     }
 }
 
+/// Maximum duration buffered for Mic Studio's test-recording playback (10 seconds).
+const TEST_RECORDING_CAPACITY: usize = SAMPLE_RATE as usize * 10;
+
 /// Input and output streams for one running mic session.
 pub struct MicStudio {
     running: Arc<AtomicBool>,
+    muted: Arc<AtomicBool>,
+    recording: Arc<AtomicBool>,
+    record_rx: Mutex<Consumer<f32>>,
     thread: Option<JoinHandle<()>>,
     meter: Arc<MicMeter>,
 }
@@ -309,10 +280,15 @@ impl MicStudio {
         feeds: Vec<Producer<f32>>,
     ) -> Result<Self, String> {
         let running = Arc::new(AtomicBool::new(true));
+        let muted = Arc::new(AtomicBool::new(false));
+        let recording = Arc::new(AtomicBool::new(false));
+        let (record_tx, record_rx) = rtrb::RingBuffer::<f32>::new(TEST_RECORDING_CAPACITY);
         let meter = Arc::new(MicMeter::default());
         let (startup, answer) = mpsc::channel();
 
         let thread_running = Arc::clone(&running);
+        let thread_muted = Arc::clone(&muted);
+        let thread_recording = Arc::clone(&recording);
         let thread_meter = Arc::clone(&meter);
         let input = input_name.to_string();
         let thread = thread::spawn(move || {
@@ -322,6 +298,9 @@ impl MicStudio {
                 settings,
                 feeds,
                 thread_running,
+                thread_muted,
+                thread_recording,
+                record_tx,
                 thread_meter,
                 startup,
             )
@@ -330,6 +309,9 @@ impl MicStudio {
         match answer.recv() {
             Ok(Ok(())) => Ok(Self {
                 running,
+                muted,
+                recording,
+                record_rx: Mutex::new(record_rx),
                 thread: Some(thread),
                 meter,
             }),
@@ -342,9 +324,45 @@ impl MicStudio {
         }
     }
 
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
+
+    /// Starts capturing processed mono samples into the test-recording ring buffer.
+    pub fn start_test_recording(&self) -> Result<(), String> {
+        self.recording.store(false, Ordering::Relaxed);
+        let mut rx = self.record_rx.lock().map_err(|error| error.to_string())?;
+        while rx.pop().is_ok() {}
+        self.recording.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Stops test recording and returns the captured dual-mono 48 kHz audio.
+    pub fn finish_test_recording(&self) -> Result<CanonicalAudio, String> {
+        self.recording.store(false, Ordering::Relaxed);
+        let mut rx = self.record_rx.lock().map_err(|error| error.to_string())?;
+        collect_dual_mono_recording(&mut rx)
+    }
+
     pub fn meter(&self) -> Arc<MicMeter> {
         Arc::clone(&self.meter)
     }
+}
+
+fn collect_dual_mono_recording(rx: &mut Consumer<f32>) -> Result<CanonicalAudio, String> {
+    let mut samples = Vec::new();
+    while let Ok(sample) = rx.pop() {
+        samples.push(sample);
+        samples.push(sample);
+    }
+    if samples.is_empty() {
+        return Err("no test audio recorded".to_string());
+    }
+    Ok(CanonicalAudio { samples })
 }
 
 impl Drop for MicStudio {
@@ -400,7 +418,7 @@ pub fn device_list() -> Result<DeviceList, String> {
 
     for device in host.devices().map_err(|error| error.to_string())? {
         let name = device.name().map_err(|error| error.to_string())?;
-        if config_48k(&device, true).is_ok() {
+        if choose_input_config(&device).is_ok() {
             list.inputs.push(name.clone());
         }
         // Outputs may run at any rate; the mic output stage resamples to match them.
@@ -432,52 +450,71 @@ fn find_device(host: &cpal::Host, name: &str, input: bool) -> Result<cpal::Devic
     Err(format!("no {role} device matches {name:?}"))
 }
 
-/// Picks an f32 configuration at 48 kHz. Bluetooth rates are resampled in a later slice.
-fn config_48k(device: &cpal::Device, input: bool) -> Result<(cpal::StreamConfig, u16), String> {
-    let ranges: Vec<_> = if input {
-        device
-            .supported_input_configs()
-            .map_err(|error| error.to_string())?
-            .collect()
-    } else {
-        device
-            .supported_output_configs()
-            .map_err(|error| error.to_string())?
-            .collect()
-    };
-
-    let wanted: &[u16] = if input { &[1, 2] } else { &[2] };
-    for channels in wanted {
-        if let Some(range) = ranges.iter().find(|range| {
+/// Picks an f32 input configuration, preferring 48 kHz and resampling any other rate.
+fn choose_input_config(
+    device: &cpal::Device,
+) -> Result<(cpal::SupportedStreamConfig, u16), String> {
+    let ranges: Vec<_> = device
+        .supported_input_configs()
+        .map_err(|error| error.to_string())?
+        .filter(|range| {
             range.sample_format() == cpal::SampleFormat::F32
-                && range.channels() == *channels
+                && (range.channels() == 1 || range.channels() == 2)
+        })
+        .collect();
+    if ranges.is_empty() {
+        return Err(format!(
+            "{} does not support f32 mono/stereo input",
+            device.name().unwrap_or_default()
+        ));
+    }
+
+    for channels in [1_u16, 2_u16] {
+        if let Some(range) = ranges.iter().find(|range| {
+            range.channels() == channels
                 && range.min_sample_rate().0 <= SAMPLE_RATE
                 && SAMPLE_RATE <= range.max_sample_rate().0
         }) {
-            let supported = range.with_sample_rate(cpal::SampleRate(SAMPLE_RATE));
-            return Ok((supported.config(), *channels));
+            return Ok((
+                range.with_sample_rate(cpal::SampleRate(SAMPLE_RATE)),
+                channels,
+            ));
         }
     }
 
-    Err(format!(
-        "{} does not support 48 kHz f32",
-        device.name().unwrap_or_default()
-    ))
+    if let Ok(default) = device.default_input_config()
+        && default.sample_format() == cpal::SampleFormat::F32
+        && (default.channels() == 1 || default.channels() == 2)
+    {
+        let channels = default.channels();
+        return Ok((default, channels));
+    }
+
+    let range = ranges
+        .into_iter()
+        .max_by_key(|range| range.max_sample_rate().0)
+        .ok_or_else(|| "no supported input config".to_string())?;
+    let channels = range.channels();
+    Ok((range.with_sample_rate(range.max_sample_rate()), channels))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mic_thread(
     input_name: &str,
     output_name: Option<&str>,
     settings: MicSettings,
     mut feeds: Vec<Producer<f32>>,
     running: Arc<AtomicBool>,
+    muted: Arc<AtomicBool>,
+    recording: Arc<AtomicBool>,
+    record_tx: Producer<f32>,
     meter: Arc<MicMeter>,
     startup: mpsc::Sender<Result<(), String>>,
 ) {
     let result = (|| -> Result<Vec<cpal::Stream>, String> {
         let host = cpal::default_host();
         let input_device = find_device(&host, input_name, true)?;
-        let (input_config, channels) = config_48k(&input_device, true)?;
+        let (input_config, channels) = choose_input_config(&input_device)?;
 
         let mut streams = Vec::new();
         if let Some(output_name) = output_name {
@@ -497,6 +534,9 @@ fn mic_thread(
             channels,
             settings,
             feeds,
+            muted,
+            recording,
+            record_tx,
             meter,
         )?;
         input_stream.play().map_err(|error| error.to_string())?;
@@ -518,23 +558,88 @@ fn mic_thread(
     }
 }
 
+/// Preallocated mono resampler converting non-48 kHz inputs (e.g. Bluetooth HFP) to 48 kHz.
+struct MicInputResampler {
+    resampler: Option<FftFixedInOut<f32>>,
+    chunk_in: usize,
+    in_buf: Vec<f32>,
+    out_buf: Vec<f32>,
+    filled: usize,
+}
+
+impl MicInputResampler {
+    fn new(input_rate: u32) -> Result<Self, String> {
+        if input_rate == SAMPLE_RATE {
+            return Ok(Self {
+                resampler: None,
+                chunk_in: 0,
+                in_buf: Vec::new(),
+                out_buf: Vec::new(),
+                filled: 0,
+            });
+        }
+
+        let resampler =
+            FftFixedInOut::<f32>::new(input_rate as usize, SAMPLE_RATE as usize, 1024, 1)
+                .map_err(|error| error.to_string())?;
+        let chunk_in = resampler.input_frames_next();
+        let chunk_out = resampler.output_frames_next();
+        Ok(Self {
+            resampler: Some(resampler),
+            chunk_in,
+            in_buf: vec![0.0; chunk_in],
+            out_buf: vec![0.0; chunk_out],
+            filled: 0,
+        })
+    }
+
+    fn push(&mut self, mono: f32, mut emit: impl FnMut(f32)) {
+        let Some(resampler) = self.resampler.as_mut() else {
+            emit(mono);
+            return;
+        };
+
+        self.in_buf[self.filled] = mono;
+        self.filled += 1;
+        if self.filled < self.chunk_in {
+            return;
+        }
+        self.filled = 0;
+
+        let inputs = [self.in_buf.as_slice()];
+        let mut outputs = [self.out_buf.as_mut_slice()];
+        if let Ok((_, written)) = resampler.process_into_buffer(&inputs, &mut outputs, None) {
+            for &sample in &self.out_buf[..written] {
+                emit(sample);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn open_input(
     device: &cpal::Device,
-    config: &cpal::StreamConfig,
+    supported: &cpal::SupportedStreamConfig,
     channels: u16,
     settings: MicSettings,
     mut feeds: Vec<Producer<f32>>,
+    muted: Arc<AtomicBool>,
+    recording: Arc<AtomicBool>,
+    mut record_tx: Producer<f32>,
     meter: Arc<MicMeter>,
 ) -> Result<cpal::Stream, String> {
     let channels = channels as usize;
     let mut chain = MicChain::new(&settings);
+    let mut resampler = MicInputResampler::new(supported.sample_rate().0)?;
     device
         .build_input_stream(
-            config,
+            &supported.config(),
             move |data: &[f32], _: &cpal::InputCallbackInfo| {
                 let mut peak = 0.0_f32;
                 let mut sum_squares = 0.0_f32;
                 let mut count = 0_usize;
+                let is_muted = muted.load(Ordering::Relaxed);
+                let is_recording = recording.load(Ordering::Relaxed);
 
                 for frame in data.chunks(channels) {
                     if frame.len() < channels {
@@ -546,16 +651,24 @@ fn open_input(
                         (_, ChannelMode::Right) => frame[1],
                         (_, ChannelMode::Mix) => (frame[0] + frame[1]) / 2.0,
                     };
-                    chain.process_into(mono, |processed| {
-                        peak = peak.max(processed.abs());
-                        sum_squares += processed * processed;
-                        count += 1;
+                    resampler.push(mono, |resampled| {
+                        chain.process_into(resampled, |processed| {
+                            // Keep DSP filters warm while muted by zeroing after MicChain.
+                            let out = if is_muted { 0.0 } else { processed };
+                            peak = peak.max(out.abs());
+                            sum_squares += out * out;
+                            count += 1;
 
-                        // Dual-mono: the processed mic is identical on both channels.
-                        for producer in &mut feeds {
-                            let _ = producer.push(processed);
-                            let _ = producer.push(processed);
-                        }
+                            if is_recording {
+                                let _ = record_tx.push(out);
+                            }
+
+                            // Dual-mono: the processed mic is identical on both channels.
+                            for producer in &mut feeds {
+                                let _ = producer.push(out);
+                                let _ = producer.push(out);
+                            }
+                        });
                     });
                 }
 
@@ -915,5 +1028,29 @@ mod tests {
         } else {
             assert_eq!(detected, None);
         }
+    }
+
+    #[test]
+    fn input_resampler_converts_44khz_to_48khz() {
+        let mut resampler = MicInputResampler::new(44_100).unwrap();
+        let mut out = Vec::new();
+        for index in 0..4_410 {
+            let sample = 0.5 * (2.0 * std::f32::consts::PI * 440.0 * index as f32 / 44_100.0).sin();
+            resampler.push(sample, |s| out.push(s));
+        }
+        assert!(!out.is_empty());
+        assert!(out.iter().all(|s| s.is_finite()));
+        assert!(out.iter().any(|s| s.abs() > 0.2));
+    }
+
+    #[test]
+    fn test_recording_captures_dual_mono_audio() {
+        let (mut tx, mut rx) = rtrb::RingBuffer::<f32>::new(64);
+        tx.push(0.25).unwrap();
+        tx.push(-0.5).unwrap();
+
+        let audio = collect_dual_mono_recording(&mut rx).unwrap();
+        assert_eq!(audio.frames(), 2);
+        assert_eq!(audio.samples, vec![0.25, 0.25, -0.5, -0.5]);
     }
 }

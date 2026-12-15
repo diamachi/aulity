@@ -171,8 +171,9 @@ void AulityFreeProcesses(AulityProcessEntry *entries) {
     free(entries);
 }
 
-int32_t AulityTapCreateForPIDs(const pid_t *pids, uint32_t count, const char *aggregateName,
-                               AudioObjectID *outTap, AudioObjectID *outAggregate) {
+int32_t AulityTapCreateForPIDs(const pid_t *pids, uint32_t count, const char *bundleID,
+                               const char *aggregateName, AudioObjectID *outTap,
+                               AudioObjectID *outAggregate) {
     if (pids == NULL || count == 0 || aggregateName == NULL || outTap == NULL ||
         outAggregate == NULL) {
         return -50;
@@ -198,6 +199,20 @@ int32_t AulityTapCreateForPIDs(const pid_t *pids, uint32_t count, const char *ag
         tapDescription.UUID = [NSUUID UUID];
         tapDescription.privateTap = YES;
         tapDescription.muteBehavior = CATapMutedWhenTapped;
+
+        if (@available(macOS 26.0, *)) {
+            if (bundleID != NULL && bundleID[0] != '\0') {
+                NSString *bundle = [NSString stringWithUTF8String:bundleID];
+                if (bundle != nil &&
+                    [tapDescription respondsToSelector:NSSelectorFromString(@"setBundleIDs:")]) {
+                    [tapDescription setValue:@[bundle] forKey:@"bundleIDs"];
+                }
+            }
+            if ([tapDescription
+                    respondsToSelector:NSSelectorFromString(@"setProcessRestoreEnabled:")]) {
+                [tapDescription setValue:@YES forKey:@"processRestoreEnabled"];
+            }
+        }
 
         AudioObjectID tap = kAudioObjectUnknown;
         OSStatus status = AudioHardwareCreateProcessTap(tapDescription, &tap);
@@ -260,4 +275,200 @@ int32_t AulityTapDestroy(AudioObjectID tap, AudioObjectID aggregate) {
         }
     }
     return firstError;
+}
+
+static const char *TransportName(UInt32 transport) {
+    switch (transport) {
+        case kAudioDeviceTransportTypeBuiltIn:
+            return "built-in";
+        case kAudioDeviceTransportTypeUSB:
+            return "usb";
+        case kAudioDeviceTransportTypeBluetooth:
+        case kAudioDeviceTransportTypeBluetoothLE:
+            return "bluetooth";
+        case kAudioDeviceTransportTypeVirtual:
+            return "virtual";
+        case kAudioDeviceTransportTypeAggregate:
+            return "aggregate";
+        case kAudioDeviceTransportTypeHDMI:
+            return "hdmi";
+        case kAudioDeviceTransportTypeDisplayPort:
+            return "displayport";
+        default:
+            return "other";
+    }
+}
+
+static uint32_t DeviceHasChannels(AudioObjectID device, AudioObjectPropertyScope scope) {
+    AudioObjectPropertyAddress addr = {
+        kAudioDevicePropertyStreamConfiguration, scope, kAudioObjectPropertyElementMain};
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(device, &addr, 0, NULL, &size) != noErr || size == 0) {
+        return 0;
+    }
+    AudioBufferList *list = malloc(size);
+    if (list == NULL) {
+        return 0;
+    }
+    uint32_t has = 0;
+    if (AudioObjectGetPropertyData(device, &addr, 0, NULL, &size, list) == noErr) {
+        for (UInt32 i = 0; i < list->mNumberBuffers; i++) {
+            if (list->mBuffers[i].mNumberChannels > 0) {
+                has = 1;
+                break;
+            }
+        }
+    }
+    free(list);
+    return has;
+}
+
+static void ReadDeviceString(AudioObjectID device, AudioObjectPropertySelector selector, char *buf,
+                             size_t cap) {
+    CFStringRef value = NULL;
+    UInt32 size = sizeof(value);
+    if (ReadProperty(device, selector, &size, &value) == noErr && value != NULL) {
+        CFStringGetCString(value, buf, cap, kCFStringEncodingUTF8);
+        CFRelease(value);
+    }
+}
+
+int32_t AulityCopyDevices(AulityDeviceEntry **outDevices, uint32_t *outCount) {
+    if (outDevices == NULL || outCount == NULL) {
+        return -50;
+    }
+    *outDevices = NULL;
+    *outCount = 0;
+
+    UInt32 size = 0;
+    AudioObjectPropertyAddress listAddr = {kAudioHardwarePropertyDevices,
+                                           kAudioObjectPropertyScopeGlobal,
+                                           kAudioObjectPropertyElementMain};
+    OSStatus status =
+        AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &listAddr, 0, NULL, &size);
+    if (status != noErr) {
+        return status;
+    }
+
+    UInt32 count = size / sizeof(AudioObjectID);
+    if (count == 0) {
+        return noErr;
+    }
+
+    AudioObjectID *ids = calloc(count, sizeof(AudioObjectID));
+    AulityDeviceEntry *entries = calloc(count, sizeof(AulityDeviceEntry));
+    if (ids == NULL || entries == NULL) {
+        free(ids);
+        free(entries);
+        return -108;
+    }
+
+    status = ReadSystemProperty(kAudioHardwarePropertyDevices, &size, ids);
+    if (status != noErr) {
+        free(ids);
+        free(entries);
+        return status;
+    }
+
+    AudioObjectID defaultIn = kAudioObjectUnknown;
+    AudioObjectID defaultOut = kAudioObjectUnknown;
+    UInt32 defSize = sizeof(AudioObjectID);
+    ReadSystemProperty(kAudioHardwarePropertyDefaultInputDevice, &defSize, &defaultIn);
+    defSize = sizeof(AudioObjectID);
+    ReadSystemProperty(kAudioHardwarePropertyDefaultOutputDevice, &defSize, &defaultOut);
+
+    UInt32 actualCount = size / sizeof(AudioObjectID);
+    if (actualCount > count) {
+        actualCount = count;
+    }
+
+    UInt32 written = 0;
+    for (UInt32 i = 0; i < actualCount; i++) {
+        AudioObjectID dev = ids[i];
+        AulityDeviceEntry entry;
+        memset(&entry, 0, sizeof(entry));
+
+        ReadDeviceString(dev, kAudioDevicePropertyDeviceUID, entry.uid, sizeof(entry.uid));
+        ReadDeviceString(dev, kAudioObjectPropertyName, entry.name, sizeof(entry.name));
+        if (strncmp(entry.name, "AulityTap-", 10) == 0) {
+            continue;
+        }
+
+        UInt32 transport = 0;
+        UInt32 tSize = sizeof(transport);
+        ReadProperty(dev, kAudioDevicePropertyTransportType, &tSize, &transport);
+        strlcpy(entry.transport, TransportName(transport), sizeof(entry.transport));
+
+        Float64 rate = 0.0;
+        UInt32 rSize = sizeof(rate);
+        ReadProperty(dev, kAudioDevicePropertyNominalSampleRate, &rSize, &rate);
+        entry.sample_rate = rate;
+
+        entry.is_input = DeviceHasChannels(dev, kAudioDevicePropertyScopeInput);
+        entry.is_output = DeviceHasChannels(dev, kAudioDevicePropertyScopeOutput);
+        entry.is_default_input = (dev == defaultIn) ? 1 : 0;
+        entry.is_default_output = (dev == defaultOut) ? 1 : 0;
+
+        entries[written++] = entry;
+    }
+
+    free(ids);
+    *outDevices = entries;
+    *outCount = written;
+    return noErr;
+}
+
+void AulityFreeDevices(AulityDeviceEntry *devices) {
+    free(devices);
+}
+
+static AulityDeviceChangeCallback gDeviceCallback = NULL;
+static void *gDeviceContext = NULL;
+
+static OSStatus DevicePropertyListener(AudioObjectID inObjectID, UInt32 inNumberAddresses,
+                                       const AudioObjectPropertyAddress *inAddresses,
+                                       void *inClientData) {
+    (void)inObjectID;
+    (void)inNumberAddresses;
+    (void)inAddresses;
+    (void)inClientData;
+    if (gDeviceCallback != NULL) {
+        gDeviceCallback(gDeviceContext);
+    }
+    return noErr;
+}
+
+static const AudioObjectPropertySelector kWatchedSelectors[3] = {
+    kAudioHardwarePropertyDevices,
+    kAudioHardwarePropertyDefaultOutputDevice,
+    kAudioHardwarePropertyDefaultInputDevice,
+};
+
+int32_t AulityStartDeviceListener(AulityDeviceChangeCallback callback, void *ctx) {
+    AulityStopDeviceListener();
+    gDeviceCallback = callback;
+    gDeviceContext = ctx;
+
+    for (size_t i = 0; i < 3; i++) {
+        AudioObjectPropertyAddress addr = {
+            kWatchedSelectors[i], kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        OSStatus status = AudioObjectAddPropertyListener(
+            kAudioObjectSystemObject, &addr, DevicePropertyListener, NULL);
+        if (status != noErr) {
+            AulityStopDeviceListener();
+            return status;
+        }
+    }
+    return noErr;
+}
+
+void AulityStopDeviceListener(void) {
+    for (size_t i = 0; i < 3; i++) {
+        AudioObjectPropertyAddress addr = {
+            kWatchedSelectors[i], kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        AudioObjectRemovePropertyListener(
+            kAudioObjectSystemObject, &addr, DevicePropertyListener, NULL);
+    }
+    gDeviceCallback = NULL;
+    gDeviceContext = NULL;
 }

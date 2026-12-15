@@ -31,6 +31,23 @@ pub struct AppPref {
     pub pinned: bool,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredEqPreset {
+    pub name: String,
+    pub profile_json: String,
+    pub raw_text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceProfile {
+    pub device_uid: String,
+    pub name: String,
+    pub transport: String,
+    pub role: Option<String>,
+    pub preferred_rate: Option<u32>,
+    pub last_seen: String,
+}
+
 pub struct Database {
     connection: Connection,
 }
@@ -77,6 +94,23 @@ impl Database {
                 CREATE TABLE IF NOT EXISTS app_settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS eq_presets (
+                    name TEXT PRIMARY KEY,
+                    profile_json TEXT NOT NULL,
+                    raw_text TEXT
+                );
+                CREATE TABLE IF NOT EXISTS device_eq (
+                    device_key TEXT PRIMARY KEY,
+                    profile_json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS device_profiles (
+                    device_uid TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    transport TEXT NOT NULL,
+                    role TEXT,
+                    preferred_rate INTEGER,
+                    last_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );",
             )
             .map_err(|error| error.to_string())?;
@@ -293,6 +327,210 @@ impl Database {
             .map_err(|error| error.to_string())?;
         Ok(())
     }
+
+    pub fn list_eq_presets(&self) -> Result<Vec<StoredEqPreset>, String> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT name, profile_json, raw_text FROM eq_presets ORDER BY name")
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(StoredEqPreset {
+                    name: row.get(0)?,
+                    profile_json: row.get(1)?,
+                    raw_text: row.get(2)?,
+                })
+            })
+            .map_err(|error| error.to_string())?;
+
+        let mut presets = Vec::new();
+        for row in rows {
+            presets.push(row.map_err(|error| error.to_string())?);
+        }
+        Ok(presets)
+    }
+
+    pub fn upsert_eq_preset(
+        &self,
+        name: &str,
+        profile_json: &str,
+        raw_text: Option<&str>,
+    ) -> Result<(), String> {
+        self.connection
+            .execute(
+                "INSERT INTO eq_presets (name, profile_json, raw_text) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(name) DO UPDATE SET
+                     profile_json = excluded.profile_json,
+                     raw_text = COALESCE(excluded.raw_text, eq_presets.raw_text)",
+                params![name, profile_json, raw_text],
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_eq_preset(&self, name: &str) -> Result<(), String> {
+        self.connection
+            .execute("DELETE FROM eq_presets WHERE name = ?1", params![name])
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_device_eq(&self, device_key: &str) -> Result<Option<String>, String> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT profile_json FROM device_eq WHERE device_key = ?1")
+            .map_err(|error| error.to_string())?;
+        let mut rows = statement
+            .query_map(params![device_key], |row| row.get::<_, String>(0))
+            .map_err(|error| error.to_string())?;
+        match rows.next() {
+            Some(row) => row.map(Some).map_err(|error| error.to_string()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn set_device_eq(&self, device_key: &str, profile_json: &str) -> Result<(), String> {
+        self.connection
+            .execute(
+                "INSERT INTO device_eq (device_key, profile_json) VALUES (?1, ?2)
+                 ON CONFLICT(device_key) DO UPDATE SET profile_json = excluded.profile_json",
+                params![device_key, profile_json],
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub fn upsert_device_profile(
+        &self,
+        device_uid: &str,
+        name: &str,
+        transport: &str,
+        preferred_rate: Option<u32>,
+    ) -> Result<(), String> {
+        self.connection
+            .execute(
+                "INSERT INTO device_profiles (device_uid, name, transport, preferred_rate, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, CURRENT_TIMESTAMP)
+                 ON CONFLICT(device_uid) DO UPDATE SET
+                     name = excluded.name,
+                     transport = excluded.transport,
+                     preferred_rate = COALESCE(excluded.preferred_rate, device_profiles.preferred_rate),
+                     last_seen = CURRENT_TIMESTAMP",
+                params![
+                    device_uid,
+                    name,
+                    transport,
+                    preferred_rate.map(i64::from),
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_device_role(&self, device_uid: &str, role: Option<&str>) -> Result<(), String> {
+        self.connection
+            .execute(
+                "UPDATE device_profiles SET role = ?1 WHERE device_uid = ?2",
+                params![role, device_uid],
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_device_profiles(&self) -> Result<Vec<DeviceProfile>, String> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT device_uid, name, transport, role, preferred_rate, last_seen
+                 FROM device_profiles ORDER BY last_seen DESC, name",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(DeviceProfile {
+                    device_uid: row.get(0)?,
+                    name: row.get(1)?,
+                    transport: row.get(2)?,
+                    role: row.get(3)?,
+                    preferred_rate: row.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u32),
+                    last_seen: row.get(5)?,
+                })
+            })
+            .map_err(|error| error.to_string())?;
+
+        let mut profiles = Vec::new();
+        for row in rows {
+            profiles.push(row.map_err(|error| error.to_string())?);
+        }
+        Ok(profiles)
+    }
+
+    pub fn list_device_eq(&self) -> Result<Vec<(String, String)>, String> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT device_key, profile_json FROM device_eq ORDER BY device_key")
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|error| error.to_string())?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row.map_err(|error| error.to_string())?);
+        }
+        Ok(entries)
+    }
+
+    pub fn list_settings(&self) -> Result<Vec<(String, String)>, String> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT key, value FROM app_settings ORDER BY key")
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|error| error.to_string())?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row.map_err(|error| error.to_string())?);
+        }
+        Ok(entries)
+    }
+
+    pub fn insert_clip_with_settings(&self, clip: &StoredClip) -> Result<u64, String> {
+        self.connection
+            .execute(
+                "INSERT INTO clips (name, path, gain, looping, retrigger, route, page, color, hotkey)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    clip.name,
+                    clip.path,
+                    clip.gain,
+                    i64::from(clip.looping),
+                    clip.retrigger,
+                    clip.route,
+                    clip.page as i64,
+                    clip.color,
+                    clip.hotkey,
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(self.connection.last_insert_rowid() as u64)
+    }
+
+    pub fn clear_all_data(&self) -> Result<(), String> {
+        self.connection
+            .execute_batch(
+                "BEGIN;
+                 DELETE FROM clips;
+                 DELETE FROM app_mixer_prefs;
+                 DELETE FROM eq_presets;
+                 DELETE FROM device_eq;
+                 DELETE FROM device_profiles;
+                 DELETE FROM app_settings;
+                 COMMIT;",
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -411,5 +649,46 @@ mod tests {
             db.get_setting("soundboard_enabled").unwrap().as_deref(),
             Some("true")
         );
+    }
+
+    #[test]
+    fn eq_presets_and_device_eq_round_trip() {
+        let db = Database::in_memory().unwrap();
+        db.upsert_eq_preset("HD 650", "{\"name\":\"HD 650\"}", Some("Preamp: -4 dB"))
+            .unwrap();
+        let presets = db.list_eq_presets().unwrap();
+        assert_eq!(presets.len(), 1);
+        assert_eq!(presets[0].name, "HD 650");
+        assert_eq!(presets[0].raw_text.as_deref(), Some("Preamp: -4 dB"));
+
+        db.set_device_eq("MacBook Pro Speakers", "{\"name\":\"Warm\"}")
+            .unwrap();
+        assert_eq!(
+            db.get_device_eq("MacBook Pro Speakers").unwrap().as_deref(),
+            Some("{\"name\":\"Warm\"}")
+        );
+
+        db.delete_eq_preset("HD 650").unwrap();
+        assert!(db.list_eq_presets().unwrap().is_empty());
+    }
+
+    #[test]
+    fn device_profiles_upsert_and_role_update() {
+        let db = Database::in_memory().unwrap();
+        db.upsert_device_profile(
+            "BuiltInSpeakerUID",
+            "MacBook Pro Speakers",
+            "built-in",
+            Some(48_000),
+        )
+        .unwrap();
+        db.set_device_role("BuiltInSpeakerUID", Some("monitor"))
+            .unwrap();
+
+        let profiles = db.list_device_profiles().unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].device_uid, "BuiltInSpeakerUID");
+        assert_eq!(profiles[0].role.as_deref(), Some("monitor"));
+        assert_eq!(profiles[0].preferred_rate, Some(48_000));
     }
 }

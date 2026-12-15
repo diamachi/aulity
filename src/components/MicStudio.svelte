@@ -1,9 +1,17 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import {
+    getMicHotkeys,
+    getMicSettings,
     micMeter,
+    playMicTestRecording,
+    setMicHotkeys,
+    setMicMuted,
     startMic,
+    startMicTestRecording,
     stopMic,
+    stopMicTestRecording,
     type ChannelMode,
     type DeviceListInfo,
   } from '../lib/ipc';
@@ -32,10 +40,16 @@
   let selfMonitor = $state(false);
 
   let micRunning = $state(false);
+  let micMuted = $state(false);
   let micPeak = $state(0);
   let micRms = $state(0);
+  let muteHotkey = $state('');
+  let pttHotkey = $state('');
+  let pttMode = $state(false);
+  let testRecState = $state<'idle' | 'recording' | 'ready' | 'playing'>('idle');
   let meterTimer: ReturnType<typeof setInterval> | null = null;
   let documentHidden = $state(false);
+  let unlistenMicState: UnlistenFn | null = null;
 
   $effect(() => {
     if (!micInput && devices.inputs.length > 0) {
@@ -65,6 +79,7 @@
           const meter = await micMeter();
           micPeak = meter.peak;
           micRms = meter.rms;
+          micMuted = meter.muted;
         } catch {
           // Ignore transient polling errors when mic stops.
         }
@@ -81,12 +96,98 @@
       documentHidden = document.hidden;
     };
     document.addEventListener('visibilitychange', onVisibility);
+
+    void (async () => {
+      try {
+        const saved = await getMicSettings();
+        if (saved) {
+          micInput = saved.input || micInput;
+          micOutput = saved.output ?? SHARED_BUS_VALUE;
+          gainDb = saved.gainDb;
+          hpfHz = saved.hpfHz ?? 0;
+          rnnoisePct = Math.round((saved.noiseSuppressionStrength ?? 0) * 100);
+          gateEnabled = saved.gateThresholdDb !== null;
+          gateThresholdDb = saved.gateThresholdDb ?? -38;
+          gateReleaseMs = saved.gateReleaseMs ?? 120;
+          channel = saved.channel ?? 'mix';
+          selfMonitor = saved.selfMonitor ?? false;
+        }
+        const hotkeys = await getMicHotkeys();
+        muteHotkey = hotkeys.muteHotkey ?? '';
+        pttHotkey = hotkeys.pttHotkey ?? '';
+        pttMode = hotkeys.pttMode;
+        const meter = await micMeter();
+        micRunning = meter.running;
+        micMuted = meter.muted;
+      } catch {
+        // Ignore startup load failures before DB initialization.
+      }
+      unlistenMicState = await listen<boolean>('mic-state-changed', (event) => {
+        micMuted = event.payload;
+      });
+    })();
+
     return () => document.removeEventListener('visibilitychange', onVisibility);
   });
 
   onDestroy(() => {
     if (meterTimer) clearInterval(meterTimer);
+    if (unlistenMicState) unlistenMicState();
   });
+
+  async function toggleMute() {
+    const next = !micMuted;
+    try {
+      await setMicMuted(next);
+      micMuted = next;
+      onStatus(next ? 'Mic muted.' : 'Mic unmuted.');
+    } catch (error) {
+      onStatus(`Mute toggle failed: ${error}`);
+    }
+  }
+
+  async function handleSaveHotkeys() {
+    try {
+      await setMicHotkeys(
+        muteHotkey.trim() || null,
+        pttHotkey.trim() || null,
+        pttMode
+      );
+      onStatus('Mic hotkeys updated.');
+    } catch (error) {
+      onStatus(`Mic hotkey failed: ${error}`);
+    }
+  }
+
+  async function handleStartTestRec() {
+    try {
+      await startMicTestRecording();
+      testRecState = 'recording';
+      onStatus('Recording mic test clip (up to 10s)…');
+    } catch (error) {
+      onStatus(`Test recording failed: ${error}`);
+    }
+  }
+
+  async function handlePlayTestRec() {
+    try {
+      const durationSec = await playMicTestRecording();
+      testRecState = 'playing';
+      onStatus(`Playing ${durationSec.toFixed(1)}s processed mic test.`);
+    } catch (error) {
+      onStatus(`Test playback failed: ${error}`);
+    }
+  }
+
+  async function handleStopTestRec() {
+    try {
+      await stopMicTestRecording();
+      testRecState = 'ready';
+      onStatus('Stopped test playback.');
+    } catch (error) {
+      onStatus(`Stop test failed: ${error}`);
+    }
+  }
 
   async function handleStart() {
     const sharedMode = micOutput === SHARED_BUS_VALUE;
@@ -230,14 +331,51 @@
     <span>{STRINGS.mic.selfMonitor}</span>
   </label>
 
-  <div class="row">
+  <div class="row action-row">
     {#if micRunning}
       <button class="panic" onclick={handleStop}>{STRINGS.mic.stop}</button>
+      <button class:panic={micMuted} onclick={toggleMute}>
+        {micMuted ? STRINGS.mic.unmute : STRINGS.mic.mute}
+      </button>
     {:else}
       <button onclick={handleStart} disabled={!micInput || !micOutput}>
         {STRINGS.mic.start}
       </button>
     {/if}
+    {#if testRecState === 'recording'}
+      <button onclick={handlePlayTestRec}>{STRINGS.mic.testRecPlay}</button>
+    {:else if testRecState === 'playing'}
+      <button class="secondary" onclick={handleStopTestRec}>{STRINGS.mic.testRecStop}</button>
+    {:else}
+      <button class="secondary" disabled={!micRunning} onclick={handleStartTestRec}>
+        {STRINGS.mic.testRecStart}
+      </button>
+      {#if testRecState === 'ready'}
+        <button class="secondary" onclick={handlePlayTestRec}>{STRINGS.mic.testRecPlay}</button>
+      {/if}
+    {/if}
+  </div>
+
+  <div class="gate-box">
+    <div class="mic-grid">
+      <label>
+        <span>{STRINGS.mic.muteHotkey}</span>
+        <input type="text" bind:value={muteHotkey} placeholder="e.g. CmdOrCtrl+Shift+M" />
+      </label>
+      <label>
+        <span>{STRINGS.mic.pttHotkey}</span>
+        <input type="text" bind:value={pttHotkey} placeholder="e.g. CmdOrCtrl+Space" />
+      </label>
+    </div>
+    <div class="action-row">
+      <label class="checkbox">
+        <input type="checkbox" bind:checked={pttMode} />
+        <span>{STRINGS.mic.pttMode}</span>
+      </label>
+      <button class="secondary" onclick={handleSaveHotkeys}>
+        {STRINGS.mic.saveHotkeys}
+      </button>
+    </div>
   </div>
 
   <div class="meter">
@@ -275,6 +413,15 @@
   }
   .row {
     margin: 1rem 0;
+  }
+  .action-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  button.secondary {
+    background: #2c3138;
   }
   label {
     display: flex;

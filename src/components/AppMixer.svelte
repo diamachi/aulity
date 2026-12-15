@@ -2,6 +2,8 @@
   import { onDestroy, onMount } from 'svelte';
   import {
     listAudioApps,
+    openPrivacySettings,
+    relaunchApp,
     setAppIgnored,
     setAppMixerSafeMode,
     setAppMute,
@@ -127,7 +129,17 @@
   </div>
 
   {#if hasTapError}
-    <p class="warning">{STRINGS.mixer.permissionHint}</p>
+    <div class="warning">
+      <p>{STRINGS.mixer.permissionHint}</p>
+      {#if isMac}
+        <div class="warning-actions">
+          <button class="secondary" onclick={() => openPrivacySettings('audio_capture')}>
+            {STRINGS.mixer.openSettings}
+          </button>
+          <button onclick={() => relaunchApp()}>{STRINGS.mixer.relaunch}</button>
+        </div>
+      {/if}
+    </div>
   {/if}
 
   {#if managedApps.length === 0}
@@ -242,6 +254,17 @@
     font-size: 0.8rem;
     color: #f4c7c3;
     margin-bottom: 0.9rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+  .warning p {
+    margin: 0;
+  }
+  .warning-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
   }
   .list {
     display: flex;
